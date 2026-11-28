@@ -1406,6 +1406,8 @@ class Brain:
             answer = self.llm.vision(
                 capture_context + (prompt or "What is on my screen right now?"), image,
                 annotate=annotate,
+                equation_layout=bool(annotate and SCREEN_SOLUTION_RE.search(prompt or "")
+                                     and not re.search(r"graph|chart|plot|grafik|geometry|geometri|çizim", prompt or "", re.I)),
             )
         finally:
             self.on_event({"type": "screen_frame_transfer", "active": False, "remote": False})

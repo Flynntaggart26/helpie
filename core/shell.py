@@ -165,13 +165,13 @@ def capture_latest_frame(timeout: float = 3.0) -> tuple[bytes, dict] | None:
     if port is None or not token:
         return None
     deadline = time.monotonic() + max(0.1, min(timeout, 5.0))
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/capture-latest",
             headers={"X-Helpie-Control-Token": token},
         )
         try:
-            with urllib.request.urlopen(request, timeout=4.0) as response:
+            with urllib.request.urlopen(request, timeout=remaining) as response:
                 if response.status != 200 or response.headers.get_content_type() != "image/png":
                     return None
                 image = response.read(40 * 1024 * 1024 + 1)
@@ -189,5 +189,5 @@ def capture_latest_frame(timeout: float = 3.0) -> tuple[bytes, dict] | None:
                 return None
         except Exception:
             return None
-        time.sleep(0.1)
+        time.sleep(max(0, min(0.1, deadline - time.monotonic())))
     return None

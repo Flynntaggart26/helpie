@@ -65,6 +65,14 @@ place a short equation or a graph in an unobstructed area. Use a graph only when
 correctly represents the solution. Do not obscure the question or invent coordinates.
 Never return HTML, SVG, JavaScript, or other executable content."""
 
+EQUATION_ANNOTATION_PROMPT = """Solve the visible question briefly. For a legible equation, give the
+result and one short explanation. Then append the marker and JSON below, replacing
+every placeholder with a value from this image. Coordinates are fractions from the
+top-left between 0 and 1. Underline the expression from its left edge to its right
+edge just below the text. Write the result in nearby blank space.
+[[HELPIE_VISUAL]]{"version":1,"items":[{"kind":"underline","x1":LEFT,"y1":BOTTOM,"x2":RIGHT,"y2":BOTTOM},{"kind":"equation","x":X,"y":Y,"text":"RESULT"}]}
+If the question is unreadable, ask for a clearer view. Omit any mark you cannot place."""
+
 SUMMARY_PROMPT = """You summarise documents for a desktop assistant whose answer is read out loud.
 - Answer in English, 3-6 short sentences, plain prose, no markdown or lists.
 - Start with the main point, then the most important details or numbers.
@@ -209,7 +217,7 @@ class Brain:
         return None
 
     def vision(self, prompt: str, image_bytes: bytes, mime: str = "image/png",
-               annotate: bool = False) -> Optional[str]:
+               annotate: bool = False, equation_layout: bool = False) -> Optional[str]:
         """Ask the selected image-capable model about a screenshot."""
         if not image_bytes or not self.available:
             return None
@@ -219,7 +227,7 @@ class Brain:
         text = prompt or "What is on my screen right now?"
         system_prompt = VISION_PROMPT
         if annotate:
-            system_prompt += "\n\n" + VISION_ANNOTATION_PROMPT
+            system_prompt += "\n\n" + (EQUATION_ANNOTATION_PROMPT if equation_layout else VISION_ANNOTATION_PROMPT)
         if self.provider == "ollama":
             messages = [
                 {"role": "system", "content": system_prompt},
