@@ -1672,6 +1672,8 @@ body.overlay-mode .overlay-root {
 }
 
 .overlay-marker {
+  scale: .60;
+  transform-origin: top left;
   position: absolute;
   display: flex;
   align-items: center;

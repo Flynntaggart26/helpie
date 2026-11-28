@@ -71,6 +71,7 @@ CONFIRM_NO = ("no", "nope", "cancel", "stop", "never mind", "don't",
               "hayır", "vazgeç", "iptal", "dur", "yok")
 
 VISUAL_REQUEST_RE = re.compile(
+    r"\b(?:write|put)\b.{0,80}\bon (?:my |the )?screen\b|\bekran[ae]\b.{0,80}\byaz\b|"
     r"\b(?:point (?:to|at|out)|show me where|highlight|mark|circle|underline|"
     r"draw (?:an? )?(?:arrow|circle|box|rectangle))\b|"
     r"\b(?:işaretle|isaretle|vurgula|daire içine al|daire icine al|"
@@ -103,6 +104,9 @@ SCREEN_REQUEST_RE = re.compile(
 )
 
 SCREEN_SOLUTION_RE = re.compile(r"\b(?:çöz\w*|coz\w*|solve\w*)\b", re.I)
+COMPANION_PROBLEM_RE = re.compile(
+    r"^(?:please\s+)?(?:solve (?:this|the visible)(?: (?:question|problem|equation))?"
+    r"|(?:bu|şu) (?:soruyu|problemi|denklemi) (?:çöz|coz))[.!?\s]*$", re.I)
 
 VISUAL_RESPONSE_MARKER = "[[HELPIE_VISUAL]]"
 VISUAL_SCHEMA_VERSION = 1
@@ -396,7 +400,9 @@ def _parse_visual_response(reply: str) -> tuple[str, list[dict]]:
         return (reply or "").strip(), []
     spoken = text.strip()
     try:
-        payload = json.loads(raw.strip())
+        raw = raw.strip()
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.S | re.I)
+        payload = json.loads(fenced.group(1) if fenced else raw)
     except (TypeError, ValueError):
         return spoken, []
     if (not isinstance(payload, dict)
@@ -780,7 +786,8 @@ class Brain:
         cancel_token = self._turn_cancel.set(cancel_event if cancel_event is not None else self._turn_cancel.get())
         source_token = self._screen_capture_source.set(source)
         explicit_token = self._explicit_screen_request.set(
-            bool(SCREEN_REQUEST_RE.search(text)))
+            bool(SCREEN_REQUEST_RE.search(text) or VISUAL_REQUEST_RE.search(text)
+                 or (source == "companion" and COMPANION_PROBLEM_RE.fullmatch(text.strip()))))
         try:
             return self._handle(text)
         finally:
@@ -947,7 +954,7 @@ class Brain:
                     r"\b(?:vurguları|işaretleri|işaretlemeleri) temizle\b", t)):
             self.on_event({"type": "visual_annotations", "items": [], "duration_ms": 0})
             return "I cleared the screen highlights."
-        if SCREEN_REQUEST_RE.search(t):
+        if self._explicit_screen_request.get() or SCREEN_REQUEST_RE.search(t):
             return self._describe_screen(raw)
 
         # document summaries

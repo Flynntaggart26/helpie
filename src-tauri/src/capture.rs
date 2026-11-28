@@ -308,22 +308,28 @@ fn encode_downscaled_png(frame: &mut Frame<'_>) -> Result<Vec<u8>, CaptureError>
     let mut aligned = Vec::new();
     let pixels = buffer.as_nopadding_buffer(&mut aligned);
     let (out_width, out_height) = scaled_dimensions(width, height);
-    let mut scaled = Vec::with_capacity(out_width as usize * out_height as usize * 4);
-    for y in 0..out_height {
-        let src_y = (u64::from(y) * u64::from(height) / u64::from(out_height)) as usize;
-        for x in 0..out_width {
-            let src_x = (u64::from(x) * u64::from(width) / u64::from(out_width)) as usize;
-            let offset = (src_y * width as usize + src_x) * 4;
-            scaled.extend_from_slice(&pixels[offset..offset + 4]);
+    let mut scaled = Vec::new();
+    let output = if (out_width, out_height) == (width, height) {
+        &pixels[..]
+    } else {
+        scaled.reserve(out_width as usize * out_height as usize * 4);
+        for y in 0..out_height {
+            let src_y = (u64::from(y) * u64::from(height) / u64::from(out_height)) as usize;
+            for x in 0..out_width {
+                let src_x = (u64::from(x) * u64::from(width) / u64::from(out_width)) as usize;
+                let offset = (src_y * width as usize + src_x) * 4;
+                scaled.extend_from_slice(&pixels[offset..offset + 4]);
+            }
         }
-    }
 
+        &scaled[..]
+    };
     let mut encoded = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut encoded, out_width, out_height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.write_header()?.write_image_data(&scaled)?;
+        encoder.write_header()?.write_image_data(output)?;
     }
     Ok(encoded)
 }

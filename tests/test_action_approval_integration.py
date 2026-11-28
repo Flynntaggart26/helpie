@@ -36,11 +36,12 @@ class ApprovalIntegrationTests(unittest.TestCase):
         self.llm.provider = "gemini"
         items = [{"kind": "underline", "x1": 0.1, "y1": 0.3, "x2": 0.8, "y2": 0.3},
                  {"kind": "equation", "x": 0.1, "y": 0.6, "text": "x = 2"}]
-        self.llm.vision.return_value = "The answer is two. [[HELPIE_VISUAL]]" + json.dumps({"version": 1, "items": items})
+        self.llm.vision.return_value = ("The answer is two. [[HELPIE_VISUAL]]```json\n"
+                                        + json.dumps({"version": 1, "items": items}) + "\n```")
         self.agent.on_event = Mock()
         with patch.object(shell, "capture_latest_frame", return_value=(b"synthetic", {"captured_at_ms": "0", "target": "test"})) as capture, \
              patch.object(shell, "live_capture_status", return_value={"active": True, "companion_active": True}):
-            reply = self.agent.handle("ekrandaki soruyu çöz", source="companion")
+            reply = self.agent.handle("bu soruyu çöz", source="companion")
         self.assertEqual(reply, "The answer is two.")
         capture.assert_called_once()
         self.assertTrue(self.llm.vision.call_args.kwargs["annotate"])

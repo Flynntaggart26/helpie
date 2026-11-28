@@ -3224,8 +3224,8 @@ async function pollOverlayState() {
             const height = overlayRoot?.clientHeight || window.innerHeight;
             const clickOffset = (2.5 * 96) / 2.54;
             const isCenteredState = state === "thinking" || state === "speaking";
-            const anchorX = isCenteredState ? 28 : 9;
-            const anchorY = isCenteredState ? 28 : 1.4;
+            const anchorX = (isCenteredState ? 28 : 9) * .60;
+            const anchorY = (isCenteredState ? 28 : 1.4) * .60;
             const targetX = ((point.x - monitor.left) / monitor.width) * width + clickOffset;
             const targetY = ((point.y - monitor.top) / monitor.height) * height + clickOffset;
             const maxLeft = Math.max(0, width - marker.offsetWidth);
