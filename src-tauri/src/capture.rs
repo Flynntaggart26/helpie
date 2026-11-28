@@ -22,6 +22,22 @@ use windows_capture::settings::{
 
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires the interactive Windows equation fixture"]
+fn capture_equation_fixture() {
+    use windows_capture::window::Window;
+    let pid: u32 = std::env::var("HELPIE_FIXTURE_PID").unwrap().parse().unwrap();
+    let window = Window::from_name(&format!("Helpie equation fixture {pid}")).unwrap();
+    assert_eq!(window.process_id().unwrap(), pid);
+    let (width, height) = (window.width().unwrap(), window.height().unwrap());
+    let start = Instant::now();
+    let (png, _) = capture_item(window, "fixture".into(), width, height, None)
+        .unwrap().unwrap();
+    eprintln!("Window frame encoded in {:?}", start.elapsed());
+    std::fs::write(std::env::var("HELPIE_FIXTURE_PNG").unwrap(), png).unwrap();
+}
+
 type CaptureError = Box<dyn Error + Send + Sync>;
 const LIVE_FRAME_MAX_WIDTH: u32 = 1600;
 const LIVE_FRAME_MAX_PIXELS: u64 = 8 * 1024 * 1024;

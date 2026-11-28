@@ -511,6 +511,37 @@ def _parse_visual_response(reply: str) -> tuple[str, list[dict]]:
     return spoken, accepted
 
 
+def _align_equation_underline(image: bytes, items: list[dict]) -> None:
+    """Tighten approximate horizontal marks over text on a uniform background."""
+    from io import BytesIO
+    from PIL import Image
+    lines = [i for i in items if i["kind"] == "underline" and i["y1"] == i["y2"]]
+    if not lines or not any(i["kind"] == "equation" for i in items):
+        return
+    try:
+        with Image.open(BytesIO(image)) as frame:
+            w, h = frame.size
+            if w * h > 16 * 1024 * 1024:
+                return
+            for line in lines:
+                x1, x2 = sorted(round(line[k] * w) for k in ("x1", "x2"))
+                y = min(h - 1, round(line["y1"] * h))
+                top = max(0, y - min(40, round(h * .07)))
+                if x2 - x1 < 12 or y <= top:
+                    continue
+                strip = frame.crop((x1, top, x2, y + 1)).convert("L")
+                row = strip.crop((0, y-top, strip.width, y-top+1))
+                low, high = row.getextrema()
+                if high - low > 12:
+                    continue
+                ink = strip.point(lambda p: 255 if abs(p - low) > 60 else 0)
+                box = ink.getbbox()
+                if box and box[2]-box[0] >= strip.width * .55 and box[3]-box[1] >= 4:
+                    line["y1"] = line["y2"] = min(y, top + box[3] + 2) / h
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return
+
+
 def _norm(text: str) -> str:
     t = (text or "").lower().strip()
     t = t.replace("’", "'").replace("`", "'").replace("´", "'")
@@ -1424,6 +1455,7 @@ class Brain:
                     "supports images and that the provider is reachable.")
         if annotate:
             answer, items = _parse_visual_response(answer)
+            _align_equation_underline(image, items)
             if items:
                 try:
                     import shell
