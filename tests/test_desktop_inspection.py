@@ -13,6 +13,22 @@ import desktop_inspection as desktop
 
 
 class DesktopInspectionTests(unittest.TestCase):
+    def test_stop_during_enumeration_invalidates_pending_review_and_resolution(self) -> None:
+        windows = [types.SimpleNamespace(hwnd=7, title="Window")]
+        source = Mock(return_value=windows)
+        selections = desktop.WindowSelections(source, lambda _: 1)
+        token = selections.refresh()[0][0]["token"]
+
+        def stop_during_enumeration():
+            selections.clear()
+            return windows
+
+        source.side_effect = stop_during_enumeration
+        with self.assertRaises(ValueError):
+            selections.resolve(token)
+        with self.assertRaises(ValueError):
+            selections.refresh()
+
     def test_window_tokens_expire_and_reject_changed_window(self) -> None:
         current = [types.SimpleNamespace(hwnd=12, title="Editor")]
         selections = desktop.WindowSelections(lambda: current, lambda _hwnd: 42)

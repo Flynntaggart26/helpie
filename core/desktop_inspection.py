@@ -23,6 +23,9 @@ class WindowSelections:
         self._snapshot = {}
 
     def refresh(self) -> tuple[list[dict], bool]:
+        with self._lock:
+            generation = {}
+            self._snapshot = generation
         windows = self._windows()
         expiry = time.monotonic() + WINDOW_TTL
         snapshot, result = {}, []
@@ -35,6 +38,8 @@ class WindowSelections:
             snapshot[token] = (window.hwnd, pid, window.title, expiry)
             result.append({"token": token, "title": title})
         with self._lock:
+            if self._snapshot is not generation:
+                raise ValueError("Window review was cancelled or replaced.")
             self._snapshot = snapshot
         return result, len(windows) > MAX_WINDOWS
 
@@ -48,6 +53,9 @@ class WindowSelections:
         hwnd, pid, title, _ = item
         if self._pid(hwnd) != pid or not any(w.hwnd == hwnd and w.title == title for w in self._windows()):
             raise ValueError("The selected window changed. List windows again.")
+        with self._lock:
+            if self._snapshot.get(token) is not item or time.monotonic() >= item[3]:
+                raise ValueError("Window selection expired. List windows again.")
         return hwnd
 
     def clear(self) -> None:
