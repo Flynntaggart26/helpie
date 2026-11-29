@@ -866,13 +866,19 @@ class Brain:
                     self._guide = None
                     return "Enable screen access and companion live view in Settings to start a walkthrough."
                 goal, previous = text[:500], ""
+                window = actions.foreground_window_identity()
+                if not window:
+                    self._guide = None
+                    return "Bring the window you want help with to the front and ask again."
             elif current and GUIDE_NEXT.fullmatch(text):
-                goal, previous, _ = current
+                goal, previous, _, window = current
             else:
                 return None
-            turn = (goal, previous, time.monotonic() + 180)
+            turn = (goal, previous, time.monotonic() + 180, window)
             self._guide = turn
             self.on_event({"type": "visual_annotations", "items": [], "duration_ms": 0})
+            if actions.foreground_window_identity() != window:
+                return "Return to the walkthrough window and ask for the next step."
         token = self._explicit_screen_request.set(True)
         try:
             prompt = (f"Walkthrough goal: {goal}\nPrevious instruction: {previous}\n"
@@ -885,7 +891,9 @@ class Brain:
         with self._guide_lock:
             if self._guide is not turn:
                 return "Walkthrough cancelled."
-            self._guide = (goal, answer[:600], time.monotonic() + 180)
+            if actions.foreground_window_identity() != window:
+                return "Return to the walkthrough window and ask for the next step."
+            self._guide = (goal, answer[:600], time.monotonic() + 180, window)
         if not previous:
             answer += " Say ‘next step’ or ‘yaptım, şimdi?’ to check a new screen frame, or ‘bitir’ to end."
         return answer
@@ -1436,7 +1444,7 @@ class Brain:
                 return 'Ask directly, for example: “What is on my screen?” I only send a frame after that request.'
             try:
                 import shell
-                capture = shell.capture_latest_frame(timeout=3.0)
+                capture = shell.capture_latest_frame(timeout=3.0, fresh=guide_turn is not None)
                 if capture:
                     session = shell.live_capture_status(timeout=1.0)
                     if not session or not session.get("active") or not session.get("companion_active"):
@@ -1483,6 +1491,8 @@ class Brain:
         elif self.llm.provider == "openai":
             endpoint = str(self.cfg.get("openai_url", ""))
             remote = urlparse(endpoint).hostname not in {"localhost", "127.0.0.1", "::1"}
+        if guide_turn and actions.foreground_window_identity() != guide_turn[3]:
+            return "Return to the walkthrough window and ask for the next step."
         self.on_event({"type": "screen_frame_transfer", "active": True, "remote": remote})
         answer = None
         annotate = source == "companion" and bool(
@@ -1519,7 +1529,8 @@ class Brain:
                     session = None
                 if session and session.get("active") and session.get("companion_active"):
                     with self._guide_lock:
-                        if guide_turn is None or self._guide is guide_turn:
+                        if guide_turn is None or (self._guide is guide_turn and
+                                                  actions.foreground_window_identity() == guide_turn[3]):
                             self.on_event({"type": "visual_annotations", "items": items[:1] if guide_turn else items,
                                            "duration_ms": 12000})
         return answer

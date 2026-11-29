@@ -158,7 +158,7 @@ def live_capture_status(timeout: float = 2.5) -> dict | None:
         return None
 
 
-def capture_latest_frame(timeout: float = 3.0) -> tuple[bytes, dict] | None:
+def capture_latest_frame(timeout: float = 3.0, *, fresh: bool = False) -> tuple[bytes, dict] | None:
     """Get one fresh frame, retrying briefly while a newly opened session warms up."""
     port = control_port()
     token = os.environ.get("HELPIE_CONTROL_TOKEN", "").strip()
@@ -167,7 +167,7 @@ def capture_latest_frame(timeout: float = 3.0) -> tuple[bytes, dict] | None:
     deadline = time.monotonic() + max(0.1, min(timeout, 5.0))
     while (remaining := deadline - time.monotonic()) > 0:
         request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/capture-latest",
+            f"http://127.0.0.1:{port}/{'capture-fresh' if fresh else 'capture-latest'}",
             headers={"X-Helpie-Control-Token": token},
         )
         try:

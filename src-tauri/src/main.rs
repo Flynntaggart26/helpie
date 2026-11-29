@@ -835,8 +835,8 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
         );
         return;
     }
-    if action == "capture-latest" {
-        if method != "GET" || target != "/capture-latest" {
+    if action == "capture-latest" || action == "capture-fresh" {
+        if method != "GET" || !matches!(target, "/capture-latest" | "/capture-fresh") {
             let _ = stream.write_all(
                 b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
@@ -852,7 +852,7 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
             }
             let frame = app
                 .try_state::<capture::LiveCaptureSession>()
-                .and_then(|session| session.latest_or_fresh());
+                .and_then(|session| session.latest_or_fresh(action == "capture-latest"));
             if !COMPANION_ACTIVE.load(Ordering::Relaxed) {
                 let _ = stream.write_all(
                     b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

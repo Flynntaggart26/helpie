@@ -189,7 +189,7 @@ impl LiveCaptureSession {
     /// Return the buffered frame if it is recent, otherwise take a fresh
     /// primary-monitor frame. This method is called only for an explicit
     /// screen question from the companion.
-    pub fn latest_or_fresh(&self) -> Option<LatestFrame> {
+    pub fn latest_or_fresh(&self, allow_cached: bool) -> Option<LatestFrame> {
         let _fresh_frame = self.fresh_frame.lock().ok()?;
         let active = self.running.load(Ordering::Acquire)
             && self
@@ -201,8 +201,10 @@ impl LiveCaptureSession {
         if !active {
             return None;
         }
-        if let Some(frame) = self.latest() {
-            return Some(frame);
+        if allow_cached {
+            if let Some(frame) = self.latest() {
+                return Some(frame);
+            }
         }
         let monitor = Monitor::primary().ok()?;
         let width = monitor.width().ok()?;

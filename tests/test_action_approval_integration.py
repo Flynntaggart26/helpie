@@ -55,7 +55,8 @@ class ApprovalIntegrationTests(unittest.TestCase):
         capture.assert_not_called()
         self.llm.vision.assert_not_called()
 
-    def test_walkthrough_uses_fresh_frames_and_forgets_finished_goal(self) -> None:
+    @patch.object(brain.actions, "foreground_window_identity", return_value=(10, 20))
+    def test_walkthrough_uses_fresh_frames_and_forgets_finished_goal(self, foreground) -> None:
         self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
         self.llm.provider = "ollama"
         for app, start, follow in [("Editor", "Nereye tıklayayım?", "Yaptım, şimdi?"),
@@ -67,8 +68,12 @@ class ApprovalIntegrationTests(unittest.TestCase):
                  patch.object(shell, "live_capture_status", return_value={"active": True, "companion_active": True}):
                 for command in (start, follow, follow):
                     self.agent.handle(command, source="companion")
+                foreground.return_value = (11, 20)
+                self.assertIn("Return to", self.agent.handle(follow, source="companion"))
+                foreground.return_value = (10, 20)
                 self.assertEqual(self.agent.handle("bitir", source="companion"), "Walkthrough ended.")
                 self.assertEqual(capture.call_count, 3)
+                self.assertTrue(all(call.kwargs["fresh"] for call in capture.call_args_list))
             calls = self.llm.vision.call_args_list
             self.assertEqual([c.args[1] for c in calls], [f[0] for f in frames])
             self.assertIn("Choose New.", calls[-1].args[0])

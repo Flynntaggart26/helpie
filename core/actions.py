@@ -275,6 +275,12 @@ def _foreground_hwnd() -> int:
         return 0
 
 
+def foreground_window_identity() -> tuple[int, int] | None:
+    hwnd = _foreground_hwnd()
+    pid = _window_pid(hwnd) if hwnd else 0
+    return (hwnd, pid) if pid else None
+
+
 def _visible_hwnds() -> set[int]:
     found: set[int] = set()
 
