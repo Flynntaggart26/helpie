@@ -479,6 +479,8 @@ class Speaker:
                 self.stop()
 
     def say(self, text: str, on_piece: Optional[Callable[[str], None]] = None) -> None:
+        if os.environ.get("HELPIE_NO_VOICE") == "1":
+            return
         text = (text or "").strip()
         if not text:
             return

@@ -529,15 +529,20 @@ def _align_equation_underline(image: bytes, items: list[dict]) -> None:
                 top = max(0, y - min(40, round(h * .07)))
                 if x2 - x1 < 12 or y <= top:
                     continue
-                strip = frame.crop((x1, top, x2, y + 1)).convert("L")
-                row = strip.crop((0, y-top, strip.width, y-top+1))
-                low, high = row.getextrema()
-                if high - low > 12:
+                bottom = min(h, y + 1 + min(24, round(h * .04)))
+                strip = frame.crop((x1, top, x2, bottom)).convert("L")
+                for baseline in range(y - top, strip.height):
+                    row = strip.crop((0, baseline, strip.width, baseline + 1))
+                    low, high = row.getextrema()
+                    if high - low <= 12:
+                        break
+                else:
                     continue
+                strip = strip.crop((0, 0, strip.width, baseline + 1))
                 ink = strip.point(lambda p: 255 if abs(p - low) > 60 else 0)
                 box = ink.getbbox()
                 if box and box[2]-box[0] >= strip.width * .55 and box[3]-box[1] >= 4:
-                    line["y1"] = line["y2"] = min(y, top + box[3] + 2) / h
+                    line["y1"] = line["y2"] = min(h - 1, top + box[3] + 2) / h
     except (OSError, ValueError, Image.DecompressionBombError):
         return
 

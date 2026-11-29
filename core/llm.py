@@ -1,6 +1,7 @@
 """Chat and vision adapters for Gemini, Ollama, and OpenAI-compatible APIs."""
 from __future__ import annotations
 
+import json
 from typing import Optional
 
 import requests
@@ -229,10 +230,47 @@ class Brain:
         if annotate:
             system_prompt += "\n\n" + (EQUATION_ANNOTATION_PROMPT if equation_layout else VISION_ANNOTATION_PROMPT)
         if self.provider == "ollama":
+            structured = annotate and equation_layout
+            if structured:
+                system_prompt = VISION_PROMPT + """
+Return JSON with answer (a brief spoken answer), underline (x1,y1,x2,y2)
+and equation (x,y,text containing just the final result). Use integer coordinates
+on a 1000 by 1000 grid: left/top = 0, right/bottom = 1000. For the underline
+give the expression's bounding box. Put the result in nearby blank space.
+Return null for a mark you cannot locate confidently."""
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": text, "images": [image_data]},
             ]
+            if structured:
+                fields = {"answer": {"type": "string"}}
+                for kind, keys in (("underline", ("x1", "y1", "x2", "y2")),
+                                   ("equation", ("x", "y", "text"))):
+                    fields[kind] = {"type": ["object", "null"], "additionalProperties": False,
+                                    "properties": {k: ({"type": "string"} if k == "text" else
+                                                       {"type": "integer", "minimum": 0, "maximum": 1000})
+                                                   for k in keys}, "required": list(keys)}
+                schema = {"type": "object", "properties": fields, "required": list(fields),
+                          "additionalProperties": False}
+                raw = self._ollama_post(messages, temperature=0, json_output=schema)
+                try:
+                    data = json.loads(raw or "")
+                except ValueError:
+                    return None
+                if not isinstance(data, dict) or not isinstance(data.get("answer"), str):
+                    return None
+                items = []
+                for kind, keys in (("underline", ("x1","y1","x2","y2")), ("equation", ("x","y"))):
+                    mark = data.get(kind)
+                    if not isinstance(mark, dict) or not all(
+                            type(mark.get(k)) is int and 0 <= mark[k] <= 1000 for k in keys):
+                        continue
+                    item = dict(mark, kind=kind)
+                    item.update({k: mark[k] / 1000 for k in keys})
+                    if kind == "underline":
+                        item["y1"] = item["y2"] = max(item["y1"], item["y2"])
+                    items.append(item)
+                return data["answer"] + "\n[[HELPIE_VISUAL]]" + json.dumps({"version": 1, "items": items})
             return self._ollama_post(messages, temperature=0.4)
 
         if self.provider == "openai":
@@ -352,7 +390,7 @@ class Brain:
         return reply
 
     def _ollama_post(self, messages: list[dict],
-                     temperature: float = 0.75) -> Optional[str]:
+                     temperature: float = 0.75, json_output: Optional[dict] = None) -> Optional[str]:
         base = (self.ollama_url or "").rstrip("/")
         if not base:
             return None
@@ -360,7 +398,9 @@ class Brain:
             response = requests.post(
                 f"{base}/api/chat",
                 json={"model": self.ollama_model, "messages": messages,
-                      "stream": False, "options": {"temperature": temperature}},
+                      "stream": False, "options": {"temperature": temperature},
+                      **({"format": json_output} if json_output else {}),
+                      **({"think": False} if json_output and self.ollama_model.startswith("gemma4:") else {})},
                 # Local models can take minutes to load on the first request.
                 timeout=240,
             )

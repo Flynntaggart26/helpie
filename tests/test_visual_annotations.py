@@ -13,6 +13,34 @@ from visual_notes import _normalize_visual_items  # noqa: E402
 
 
 class VisualAnnotationTests(unittest.TestCase):
+    def test_line_predicted_through_text_moves_below_ink(self) -> None:
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+        from brain import _align_equation_underline
+        frame = Image.new("RGB", (200, 200), "white")
+        draw = ImageDraw.Draw(frame)
+        for x in range(20, 115, 10):
+            draw.rectangle((x, 78, x + 4, 86), fill="black")
+        encoded = BytesIO()
+        frame.save(encoded, format="PNG")
+        line = {"kind": "underline", "x1": .1, "x2": .6, "y1": .41, "y2": .41}
+        _align_equation_underline(encoded.getvalue(), [line, {"kind": "equation"}])
+        self.assertEqual((line["y1"], line["y2"]), (89 / 200, 89 / 200))
+
+    def test_ollama_solution_keeps_spoken_text_and_validated_marks_separate(self) -> None:
+        from llm import Brain
+        from unittest.mock import patch
+        model = Brain(provider="ollama")
+        result = {"answer": "Four.", "equation": {"x": 500, "y": 600, "text": "x = 4"},
+                  "underline": {"x1": -1, "x2": 700, "y1": 400, "y2": 400}}
+        with patch.object(model, "_ollama_post", return_value=json.dumps(result)) as post:
+            reply = model.vision("Solve this", b"fixture", annotate=True, equation_layout=True)
+        self.assertTrue(post.call_args.kwargs["json_output"])
+        answer, items = _parse_visual_response(reply)
+        self.assertEqual(answer, "Four.")
+        self.assertEqual([i["kind"] for i in items], ["equation"])
+        self.assertEqual(items[0]["x"], 0.5)
+
     def test_explanation_must_match_the_spoken_answer(self) -> None:
         payload = {"version": 1, "items": [
             {"kind": "pin", "x": 0.2, "y": 0.3, "explanation": "The first point is here."},
