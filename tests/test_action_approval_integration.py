@@ -55,6 +55,26 @@ class ApprovalIntegrationTests(unittest.TestCase):
         capture.assert_not_called()
         self.llm.vision.assert_not_called()
 
+    def test_walkthrough_uses_fresh_frames_and_forgets_finished_goal(self) -> None:
+        self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
+        self.llm.provider = "ollama"
+        for app, start, follow in [("Editor", "Nereye tıklayayım?", "Yaptım, şimdi?"),
+                                   ("Spreadsheet", "Where should I click?", "Next step")]:
+            self.llm.vision.reset_mock()
+            self.llm.vision.side_effect = ["Choose File.", "Choose New.", "Choose Blank."]
+            frames = [(f"{app}-{i}".encode(), {"captured_at_ms": "0"}) for i in range(3)]
+            with patch.object(shell, "capture_latest_frame", side_effect=frames) as capture, \
+                 patch.object(shell, "live_capture_status", return_value={"active": True, "companion_active": True}):
+                for command in (start, follow, follow):
+                    self.agent.handle(command, source="companion")
+                self.assertEqual(self.agent.handle("bitir", source="companion"), "Walkthrough ended.")
+                self.assertEqual(capture.call_count, 3)
+            calls = self.llm.vision.call_args_list
+            self.assertEqual([c.args[1] for c in calls], [f[0] for f in frames])
+            self.assertIn("Choose New.", calls[-1].args[0])
+            self.assertTrue(all(c.kwargs["annotate"] for c in calls))
+            self.assertIsNone(self.agent._guide)
+
     def test_approval_executes_once_and_cancel_prevents_execution(self) -> None:
         self.assertIn("Calculator", self.agent.handle("explain quantum theory"))
         self.action.assert_not_called()

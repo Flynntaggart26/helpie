@@ -109,6 +109,9 @@ COMPANION_PROBLEM_RE = re.compile(
     r"|(?:bu|şu) (?:soruyu|problemi|denklemi) (?:çöz|coz))[.!?\s]*$", re.I)
 
 VISUAL_RESPONSE_MARKER = "[[HELPIE_VISUAL]]"
+GUIDE_START = re.compile(r"\b(?:guide me on (?:my|this) screen|walk me through (?:this|what I see)|where (?:do|should) I click|nereye tıklamalıyım|nereye tıklayayım|ekranda adım adım göster)\b", re.I)
+GUIDE_NEXT = re.compile(r"(?:yaptım[, ]+şimdi|sıradaki adım|done[, ]+(?:what(?:'s| is) next|now what)|next step)[?.! ]*", re.I)
+GUIDE_END = re.compile(r"(?:rehberliği bitir|bitir|end (?:the )?(?:guide|walkthrough)|stop guiding)[.! ]*", re.I)
 VISUAL_SCHEMA_VERSION = 1
 GRAPH_TOKEN_RE = re.compile(
     r"(?P<space>\s+)|(?P<number>(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)|"
@@ -676,6 +679,8 @@ class Brain:
         self._screen_capture_source = contextvars.ContextVar(
             "helpie_screen_capture_source", default="chat",
         )
+        self._guide = None
+        self._guide_lock = threading.RLock()
         self._explicit_screen_request = contextvars.ContextVar(
             "helpie_explicit_screen_request", default=False,
         )
@@ -825,6 +830,10 @@ class Brain:
             bool(SCREEN_REQUEST_RE.search(text) or VISUAL_REQUEST_RE.search(text)
                  or (source == "companion" and COMPANION_PROBLEM_RE.fullmatch(text.strip()))))
         try:
+            if source == "companion":
+                guided = self._guide_request(text.strip())
+                if guided is not None:
+                    return guided
             return self._handle(text)
         finally:
             self._turn_cancel.reset(cancel_token)
@@ -833,12 +842,53 @@ class Brain:
             self._screen_capture_allowed.reset(token)
 
     def cancel_model_proposal(self) -> None:
+        with self._guide_lock:
+            self._guide = None
         with self._model_proposal_lock:
             had_proposal = self._model_proposal is not None
             self._model_proposal = None
             self._model_proposal_generation += 1
         if had_proposal:
             audit.log("Pending action cancelled", source="action")
+
+    def _guide_request(self, text: str) -> Optional[str]:
+        with self._guide_lock:
+            current = self._guide
+            if current and time.monotonic() >= current[2]:
+                current = self._guide = None
+            if current and GUIDE_END.fullmatch(text):
+                self._guide = None
+                self.on_event({"type": "visual_annotations", "items": [], "duration_ms": 0})
+                return "Walkthrough ended."
+            if GUIDE_START.search(text):
+                if not (self._screen_capture_allowed.get() and self.cfg.get("screen_context_consent")
+                        and self.cfg.get("companion_live_view_consent")):
+                    self._guide = None
+                    return "Enable screen access and companion live view in Settings to start a walkthrough."
+                goal, previous = text[:500], ""
+            elif current and GUIDE_NEXT.fullmatch(text):
+                goal, previous, _ = current
+            else:
+                return None
+            turn = (goal, previous, time.monotonic() + 180)
+            self._guide = turn
+            self.on_event({"type": "visual_annotations", "items": [], "duration_ms": 0})
+        token = self._explicit_screen_request.set(True)
+        try:
+            prompt = (f"Walkthrough goal: {goal}\nPrevious instruction: {previous}\n"
+                      "Use this new frame. Explain only the next visible step and point to its target. "
+                      "If the expected window or target is missing, ask the user to show it. "
+                      "If the goal is complete, say so.")
+            answer = self._describe_screen(prompt, guide_turn=turn)
+        finally:
+            self._explicit_screen_request.reset(token)
+        with self._guide_lock:
+            if self._guide is not turn:
+                return "Walkthrough cancelled."
+            self._guide = (goal, answer[:600], time.monotonic() + 180)
+        if not previous:
+            answer += " Say ‘next step’ or ‘yaptım, şimdi?’ to check a new screen frame, or ‘bitir’ to end."
+        return answer
 
     def _handle(self, text: str) -> str:
         with self._model_proposal_lock:
@@ -1360,7 +1410,7 @@ class Brain:
         return "Sorry, something went wrong while answering."
 
     # ------------------------------------------------------------------ #
-    def _describe_screen(self, prompt: str) -> str:
+    def _describe_screen(self, prompt: str, guide_turn=None) -> str:
         cancel_event = self._turn_cancel.get()
         if cancel_event and cancel_event.is_set():
             return "Screen request cancelled."
@@ -1442,7 +1492,7 @@ class Brain:
             answer = self.llm.vision(
                 capture_context + (prompt or "What is on my screen right now?"), image,
                 annotate=annotate,
-                equation_layout=bool(annotate and SCREEN_SOLUTION_RE.search(prompt or "")
+                equation_layout=bool(guide_turn is None and annotate and SCREEN_SOLUTION_RE.search(prompt or "")
                                      and not re.search(r"graph|chart|plot|grafik|geometry|geometri|çizim", prompt or "", re.I)),
             )
         finally:
@@ -1468,8 +1518,10 @@ class Brain:
                 except Exception:
                     session = None
                 if session and session.get("active") and session.get("companion_active"):
-                    self.on_event({"type": "visual_annotations", "items": items,
-                                   "duration_ms": 12000})
+                    with self._guide_lock:
+                        if guide_turn is None or self._guide is guide_turn:
+                            self.on_event({"type": "visual_annotations", "items": items[:1] if guide_turn else items,
+                                           "duration_ms": 12000})
         return answer
 
     @staticmethod
