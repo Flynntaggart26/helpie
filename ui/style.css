@@ -1564,6 +1564,8 @@ kbd { padding: 2px 6px; color: #dbe6f5; }
   .overlay-speaking-orb,
   .overlay-speaking-orb i,
   .overlay-click-ripple,
+  .overlay-annotations,
+  .overlay-annotation-underline,
   .overlay-marker.is-clicking .overlay-cursor,
   .overlay-capture-indicator::before {
     animation: none !important;
@@ -1745,8 +1747,8 @@ body.overlay-mode .overlay-root {
   inset: 8px;
   border: 3px solid #06111f;
   border-radius: 50%;
-  background: #075bdc;
-  box-shadow: inset 0 3px 5px rgba(151, 204, 255, .25), 0 0 12px rgba(88, 182, 255, .9), 0 0 24px rgba(29, 128, 255, .5);
+  background: radial-gradient(circle at 32% 26%, #9adfff 0%, #318bea 26%, #115cc5 56%, #09316d 100%);
+  box-shadow: inset 0 0 0 1px #95cfff99, 0 0 8px #409dfbb3, 0 2px 14px #13478a80;
   will-change: transform;
 }
 #file-review-results { padding-left: 1.5rem; }
@@ -1773,9 +1775,9 @@ body.overlay-mode .overlay-root {
 }
 .overlay-marker.is-clicking .overlay-click-ripple {
   display: block;
-  animation: overlay-click-ripple 560ms cubic-bezier(.15,.7,.2,1) both;
+  animation: overlay-click-ripple 480ms cubic-bezier(.16,.64,.24,1) both;
 }
-.overlay-marker.is-clicking .overlay-cursor { animation: overlay-click-press 560ms ease-out; }
+.overlay-marker.is-clicking .overlay-cursor { animation: overlay-click-press 420ms ease-out; }
 .overlay-tag {
   position: relative;
   z-index: 1;
@@ -1798,8 +1800,13 @@ body.overlay-mode .overlay-root {
   height: 100%;
   overflow: visible;
   pointer-events: none;
-  animation: overlay-annotation-in 140ms ease-out;
 }
+.overlay-annotations.entering { animation: overlay-annotation-in 160ms ease-out; }
+.overlay-annotations.entering .overlay-annotation-underline {
+  stroke-dasharray: 1 1;
+  animation: overlay-ink-in 260ms cubic-bezier(.22,.76,.24,1) both;
+}
+@keyframes overlay-ink-in { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
 .overlay-annotation-pin {
   fill: #ffca52;
   stroke: #111827;
@@ -2088,16 +2095,16 @@ body.voice-close-mode > :not(.voice-close-button):not(.guide-next) { display: no
 }
 
 @keyframes overlay-dot-fold {
-  0%, 100% { transform: translate(0, 0); }
-  42%, 58% { transform: translate(var(--fold-x), var(--fold-y)); }
+  0%, 12%, 92%, 100% { transform: translate(0, 0) scale(1); }
+  46%, 54% { transform: translate(var(--fold-x), var(--fold-y)) scale(.74); }
 }
 
 @keyframes overlay-heartbeat {
   0%, 100% { transform: scale(1); }
-  14% { transform: scale(1.17); }
-  28% { transform: scale(1.02); }
-  39% { transform: scale(1.11); }
-  58% { transform: scale(1); }
+  16% { transform: scale(1.12); }
+  29% { transform: scale(.99); }
+  41% { transform: scale(1.065); }
+  66% { transform: scale(1); }
 }
 
 @keyframes overlay-click-ripple {
@@ -2148,7 +2155,7 @@ body.voice-close-mode > :not(.voice-close-button):not(.guide-next) { display: no
 .overlay-state-thinking .overlay-cursor { display: none; }
 .overlay-state-thinking .overlay-thinking-dots {
   display: block;
-  animation: overlay-thinking-fold 2.2s linear infinite;
+  animation: overlay-thinking-fold 2.2s cubic-bezier(.4,.08,.42,1) infinite;
 }
 .overlay-state-thinking .overlay-speaking-orb { display: none; }
 .overlay-state-thinking .overlay-marker { animation: none; }
@@ -2165,7 +2172,7 @@ body.voice-close-mode > :not(.voice-close-button):not(.guide-next) { display: no
 .overlay-state-speaking .overlay-speaking-orb { display: block; }
 .overlay-state-speaking[data-speech-meter="true"] .overlay-speaking-orb i {
   animation: none;
-  transform: scale(calc(1 + var(--speech-level, 0) * .55));
+  transform: scale(calc(1 + var(--speech-level, 0) * .38));
   transition: transform 120ms cubic-bezier(.22, .8, .3, 1);
 }
 @media (prefers-reduced-motion: reduce) {

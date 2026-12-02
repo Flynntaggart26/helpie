@@ -2773,6 +2773,7 @@ function updateOverlayAnnotations(payload, monitor) {
     return;
   }
   if (revision === overlayAnnotationRevision) return;
+  const replacing = Boolean(document.querySelector(".overlay-annotations"));
   overlayAnnotationRevision = revision;
   clearOverlayAnnotations();
   if (!monitor?.primary || monitor.width <= 0 || monitor.height <= 0) return;
@@ -2788,7 +2789,7 @@ function updateOverlayAnnotations(payload, monitor) {
 
   const valid = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("class", "overlay-annotations");
+  svg.setAttribute("class", replacing ? "overlay-annotations" : "overlay-annotations entering");
   svg.setAttribute("viewBox", `0 0 ${monitor.width} ${monitor.height}`);
   svg.setAttribute("preserveAspectRatio", "none");
   svg.setAttribute("aria-hidden", "true");
@@ -3031,6 +3032,7 @@ function updateOverlayAnnotations(payload, monitor) {
       line.setAttribute("y2", String(item.y2 * monitor.height));
       if (item.kind === "arrow") line.setAttribute("marker-end", `url(#${markerId})`);
       line.setAttribute("class", item.kind === "underline" ? "overlay-annotation-arrow overlay-annotation-underline" : "overlay-annotation-arrow");
+      if (item.kind === "underline") line.setAttribute("pathLength", "1");
       svg.appendChild(line);
       addLabel(item.label, (item.x1 + item.x2) * monitor.width / 2,
         (item.y1 + item.y2) * monitor.height / 2 - 12);
