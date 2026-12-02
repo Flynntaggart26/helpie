@@ -3289,6 +3289,26 @@ async function boot() {
       catch (_) { button.disabled = false; button.title = "Could not close Helpie. Try again."; }
     });
     document.body.appendChild(button);
+    const next = document.createElement("button");
+    next.className = "guide-next";
+    next.textContent = "Next step";
+    next.title = "Check a new screen frame for the next step";
+    next.hidden = true;
+    next.onclick = async () => {
+      next.disabled = true;
+      try {
+        if ((await api("/api/guide/status")).available) {
+          await api("/api/ask", {method: "POST", body: JSON.stringify({source:"companion", text:"Next step"})});
+        }
+      } finally { next.disabled = false; }
+    };
+    document.body.appendChild(next);
+    async function refreshNext() {
+      try { next.hidden = !(await api("/api/guide/status")).available; }
+      catch (_) { next.hidden = true; }
+      setTimeout(refreshNext, document.hidden ? 4000 : 1000);
+    }
+    refreshNext();
     return;
   }
   if (view === "overlay") {

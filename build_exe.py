@@ -44,6 +44,7 @@ HIDDEN_IMPORTS = [
     "config",
     "actions",
     "desktop_inspection",
+    "scroll_anchor",
     "brain",
     "llm",
     "documents",

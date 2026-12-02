@@ -1963,7 +1963,8 @@ body.overlay-mode .overlay-root {
 @media (prefers-reduced-motion: reduce) { .voice-banner { animation: none; } .voice-banner-wave i { transition: none; } }
 
 html.voice-close-mode, body.voice-close-mode { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
-body.voice-close-mode > :not(.voice-close-button) { display: none !important; }
+body.voice-close-mode > :not(.voice-close-button):not(.guide-next) { display: none !important; }
+.guide-next { position: absolute; top: 0; left: 40px; height: 36px; background: #101f34; color: white; border: 1px solid #527396; border-radius: 10px; cursor: pointer; }
 .voice-close-button {
   width: 36px; height: 36px; display: grid; place-items: center; padding: 0;
   border: 1px solid rgba(175, 218, 255, .42); border-radius: 12px;

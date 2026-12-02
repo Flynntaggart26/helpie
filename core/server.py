@@ -271,7 +271,7 @@ class App:
                         }
         return dict(self._live_capture_status)
 
-    def set_visual_annotations(self, items: list[dict], duration_ms: int) -> None:
+    def set_visual_annotations(self, items: list[dict], duration_ms: int, anchor=None) -> None:
         duration_ms = max(1000, min(15000, int(duration_ms)))
         with self._visual_annotations_lock:
             revision = int(self._visual_annotations.get("revision", 0)) + 1
@@ -279,6 +279,7 @@ class App:
                 "schema_version": VISUAL_SCHEMA_VERSION,
                 "revision": revision,
                 "items": items,
+                "anchor": anchor, "original": items, "next_check": 0.0,
                 "duration_ms": duration_ms,
                 "expires_at": time.monotonic() + duration_ms / 1000,
             }
@@ -306,8 +307,36 @@ class App:
 
     def current_visual_annotations(self) -> dict:
         with self._visual_annotations_lock:
+            tracked = self._visual_annotations
+            now = time.monotonic()
+            anchor = tracked.get("anchor")
+            check = (anchor and tracked["next_check"] <= now < tracked["expires_at"]
+                     and self.cfg.get("companion_live_view_consent") and self.cfg.get("screen_context_consent"))
+            if check:
+                tracked["next_check"] = now + 1
+        if check:
+            import shell
+            import scroll_anchor
+            try:
+                frame = shell.capture_latest_frame(timeout=.4, buffered=True)
+                dy = scroll_anchor.vertical_shift(anchor, frame[0]) if frame else None
+            except (ValueError, OSError):
+                dy = None
+            moved = []
+            for item in tracked["original"] if dy is not None else ():
+                shifted = dict(item)
+                for key in ("y", "y1", "y2"):
+                    if key in shifted:
+                        shifted[key] += dy
+                if all(0 <= shifted[k] <= 1 for k in ("y", "y1", "y2") if k in shifted):
+                    moved.append(shifted)
+            with self._visual_annotations_lock:
+                if self._visual_annotations is tracked and tracked["items"] != moved:
+                    tracked["items"] = moved
+                    tracked["revision"] += 1
+        with self._visual_annotations_lock:
             current = self._visual_annotations
-            if current.get("items") and current.get("expires_at", 0.0) <= time.monotonic():
+            if (current.get("items") or current.get("anchor")) and current.get("expires_at", 0.0) <= time.monotonic():
                 revision = int(current.get("revision", 0)) + 1
                 self._visual_annotations = {
                     "schema_version": VISUAL_SCHEMA_VERSION, "revision": revision,
@@ -339,12 +368,14 @@ class App:
                 "remote": bool(event.get("remote")),
             }
         if event.get("type") == "visual_annotations":
+            event = dict(event)
+            anchor = event.pop("_local_anchor", None)
             items = event.get("items")
             if isinstance(items, list):
                 clean = [{k: v for k, v in item.items() if k != "explanation"} for item in items]
                 self._visual_turn.links = [(item.get("explanation", ""), index)
                                            for index, item in enumerate(items) if item.get("explanation")]
-                self.set_visual_annotations(clean, event.get("duration_ms", 12000))
+                self.set_visual_annotations(clean, event.get("duration_ms", 12000), anchor)
         self.bus.push(event)
 
     def _start_wake_word(self) -> None:
@@ -1014,6 +1045,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/health":
                 self._json({"ok": True, "version": updater.current_version()})
+                return
+            if path == "/api/guide/status":
+                self._json({"available": app.brain.can_continue_guide()})
                 return
             if path == "/api/overlay/state":
                 self._json({"state": app.state,

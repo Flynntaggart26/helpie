@@ -445,7 +445,7 @@ fn show_voice_close(app: &AppHandle, port: u16) {
     let x = position.x + (monitor.size().width as i32 / 2) + (130.0 * scale).round() as i32;
     let y = position.y + (24.0 * scale).round() as i32;
     let _ = window.set_position(PhysicalPosition::new(x, y));
-    let _ = window.set_size(PhysicalSize::new(size, size));
+    let _ = window.set_size(PhysicalSize::new((142.0 * scale).round() as u32, size));
     show_interactive_without_activation(&window);
 }
 
@@ -835,8 +835,8 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
         );
         return;
     }
-    if action == "capture-latest" || action == "capture-fresh" {
-        if method != "GET" || !matches!(target, "/capture-latest" | "/capture-fresh") {
+    if matches!(action.as_str(), "capture-latest" | "capture-fresh" | "capture-buffer") {
+        if method != "GET" || !matches!(target, "/capture-latest" | "/capture-fresh" | "/capture-buffer") {
             let _ = stream.write_all(
                 b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
@@ -852,7 +852,8 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
             }
             let frame = app
                 .try_state::<capture::LiveCaptureSession>()
-                .and_then(|session| session.latest_or_fresh(action == "capture-latest"));
+                .and_then(|session| if action == "capture-buffer" { session.latest() }
+                          else { session.latest_or_fresh(action == "capture-latest") });
             if !COMPANION_ACTIVE.load(Ordering::Relaxed) {
                 let _ = stream.write_all(
                     b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

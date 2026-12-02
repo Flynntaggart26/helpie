@@ -14,6 +14,7 @@ from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import actions
+import scroll_anchor
 import action_policy
 import audit
 import documents
@@ -851,6 +852,10 @@ class Brain:
         if had_proposal:
             audit.log("Pending action cancelled", source="action")
 
+    def can_continue_guide(self) -> bool:
+        with self._guide_lock:
+            return bool(self._guide and self._guide[1] and time.monotonic() < self._guide[2])
+
     def _guide_request(self, text: str) -> Optional[str]:
         with self._guide_lock:
             current = self._guide
@@ -1440,6 +1445,8 @@ class Brain:
         self.on_event({"type": "state", "value": "capturing"})
         source = self._screen_capture_source.get()
         if source == "companion":
+            solution_window = (actions.foreground_window_identity() if guide_turn is None
+                               and SCREEN_SOLUTION_RE.search(prompt or "") else None)
             if not self._explicit_screen_request.get():
                 return 'Ask directly, for example: “What is on my screen?” I only send a frame after that request.'
             try:
@@ -1531,8 +1538,13 @@ class Brain:
                     with self._guide_lock:
                         if guide_turn is None or (self._guide is guide_turn and
                                                   actions.foreground_window_identity() == guide_turn[3]):
-                            self.on_event({"type": "visual_annotations", "items": items[:1] if guide_turn else items,
+                            self.on_event({"type": "visual_annotations", "_local_anchor": scroll_anchor.make_anchor(image, items),
+                                           "items": items[:1] if guide_turn else items,
                                            "duration_ms": 12000})
+                            if (guide_turn is None and solution_window and
+                                    solution_window == actions.foreground_window_identity() and
+                                    not (cancel_event and cancel_event.is_set())):
+                                self._guide = (prompt[:500], answer[:600], time.monotonic()+180, solution_window)
         return answer
 
     @staticmethod
