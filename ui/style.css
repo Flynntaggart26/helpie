@@ -625,6 +625,17 @@ button, input, select, textarea { font-family: inherit; }
 }
 .note:hover { border-color: #2a3a52; background: #0f1824; transform: translateX(2px); }
 .note time { color: var(--dim); font-size: 11px; white-space: nowrap; padding-top: 2px; font-weight: 500; }
+#note-list .note {
+  flex-direction: column; gap: 6px; padding: 14px 18px;
+  background: linear-gradient(105deg, #132032, #0d1521 70%);
+  border-inline-start: 3px solid #618ec7; transform: none;
+}
+#note-list .note time { color: #abc2df; font-variant-numeric: tabular-nums; }
+#note-list .note span { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; max-width: 80ch; }
+#view-notes .visual-note-toolbar {
+  padding: 10px; background: #101a28; border: 1px solid var(--line-soft); border-radius: 10px;
+}
+#view-notes .visual-note-item-copy strong { white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
 .empty { color: var(--dim); font-size: 13px; padding: 16px 4px; text-align: center; }
 
 /* commands */
@@ -1826,14 +1837,11 @@ body.overlay-mode .overlay-root {
   pointer-events: none;
 }
 .overlay-annotation-equation {
-  fill: #fff;
-  font: 600 24px "Segoe UI", sans-serif;
-  paint-order: stroke;
-  stroke: #08111d;
-  stroke-width: 7px;
-  stroke-linejoin: round;
-  vector-effect: non-scaling-stroke;
+  fill: #f5faff;
+  font: 600 22px "Cambria Math", "Segoe UI", sans-serif;
 }
+.overlay-equation-back { fill: #102239; stroke: #90c9ed; stroke-width: 1.3; }
+.overlay-annotation-underline { stroke-linecap: round; stroke-width: 3; filter: drop-shadow(0 1px 1px #13273e); }
 .overlay-annotation-graph-frame {
   fill: rgba(8, 17, 29, 0.82);
   stroke: #83a4c8;

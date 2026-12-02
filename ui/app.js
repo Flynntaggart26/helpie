@@ -3030,7 +3030,7 @@ function updateOverlayAnnotations(payload, monitor) {
       line.setAttribute("x2", String(item.x2 * monitor.width));
       line.setAttribute("y2", String(item.y2 * monitor.height));
       if (item.kind === "arrow") line.setAttribute("marker-end", `url(#${markerId})`);
-      line.setAttribute("class", "overlay-annotation-arrow");
+      line.setAttribute("class", item.kind === "underline" ? "overlay-annotation-arrow overlay-annotation-underline" : "overlay-annotation-arrow");
       svg.appendChild(line);
       addLabel(item.label, (item.x1 + item.x2) * monitor.width / 2,
         (item.y1 + item.y2) * monitor.height / 2 - 12);
@@ -3044,6 +3044,26 @@ function updateOverlayAnnotations(payload, monitor) {
   }
   if (!svg.querySelector("circle, ellipse, rect, line, text, polygon, polyline")) return;
   root.appendChild(svg);
+  for (const equation of svg.querySelectorAll(".overlay-annotation-equation")) {
+    // Measure after attachment so the backing fits the actual math glyphs.
+    const inset = 10;
+    const maxWidth = monitor.width - 2 * inset;
+    if (maxWidth <= 0) continue;
+    if (equation.getComputedTextLength() > maxWidth) {
+      equation.setAttribute("textLength", String(maxWidth));
+      equation.setAttribute("lengthAdjust", "spacingAndGlyphs");
+    }
+    const box = equation.getBBox();
+    const dx = Math.max(inset - box.x, Math.min(0, monitor.width - inset - box.x - box.width));
+    const dy = Math.max(inset - box.y, Math.min(0, monitor.height - inset - box.y - box.height));
+    equation.setAttribute("transform", `translate(${dx} ${dy})`);
+    const plate = document.createElementNS(svg.namespaceURI, "rect");
+    for (const [key, value] of Object.entries({x: box.x+dx-8, y: box.y+dy-5,
+      width: box.width+16, height: box.height+10, rx: 7, class: "overlay-equation-back"})) {
+      plate.setAttribute(key, String(value));
+    }
+    equation.before(plate);
+  }
   overlayAnnotationTimer = setTimeout(clearOverlayAnnotations,
     Math.max(1000, Math.min(15000, Number(payload?.duration_ms) || 12000)));
 }
