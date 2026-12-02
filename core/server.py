@@ -319,16 +319,17 @@ class App:
             import scroll_anchor
             try:
                 frame = shell.capture_latest_frame(timeout=.4, buffered=True)
-                dy = scroll_anchor.vertical_shift(anchor, frame[0]) if frame else None
+                shift = scroll_anchor.scroll_shift(anchor, frame[0]) if frame else None
             except (ValueError, OSError):
-                dy = None
+                shift = None
             moved = []
-            for item in tracked["original"] if dy is not None else ():
+            for item in tracked["original"] if shift is not None else ():
                 shifted = dict(item)
-                for key in ("y", "y1", "y2"):
-                    if key in shifted:
-                        shifted[key] += dy
-                if all(0 <= shifted[k] <= 1 for k in ("y", "y1", "y2") if k in shifted):
+                for axis, delta in zip("xy", shift):
+                    for key in (axis, axis+"1", axis+"2"):
+                        if key in shifted:
+                            shifted[key] += delta
+                if all(0 <= shifted[k] <= 1 for k in ("x","x1","x2","y","y1","y2") if k in shifted):
                     moved.append(shifted)
             with self._visual_annotations_lock:
                 if self._visual_annotations is tracked and tracked["items"] != moved:

@@ -8,15 +8,17 @@ import unittest
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
-from scroll_anchor import make_anchor, vertical_shift
+from scroll_anchor import make_anchor, scroll_shift
 
 
 class ScrollTests(unittest.TestCase):
     def test_text_moves_disappears_and_has_ambiguous_duplicate(self):
-        def frame(rows):
+        def frame(rows, x=60, zoom=False):
             image = Image.new("RGB", (400, 400), "white")
             for row in rows:
-                ImageDraw.Draw(image).text((60, row), "2x + 3 = 11", fill="black")
+                ImageDraw.Draw(image).text((x, row), "2x + 3 = 11", fill="black")
+            if zoom:
+                image = image.resize((600,600)).crop((0,0,400,400))
             out = BytesIO()
             image.save(out, "PNG")
             return out.getvalue()
@@ -24,6 +26,8 @@ class ScrollTests(unittest.TestCase):
         line = dict(kind="underline", x1=.15, x2=.45, y1=.30, y2=.30)
         anchor = make_anchor(frame([100]), [line])
         self.assertIsNotNone(anchor)
-        self.assertEqual(vertical_shift(anchor, frame([36])), -64/400)
-        self.assertIsNone(vertical_shift(anchor, frame([])))
-        self.assertIsNone(vertical_shift(anchor, frame([36, 160])))
+        self.assertEqual(scroll_shift(anchor, frame([36])), (0, -64/400))
+        self.assertEqual(scroll_shift(anchor, frame([36], x=84)), (24/400, -64/400))
+        self.assertIsNone(scroll_shift(anchor, frame([100], zoom=True)))
+        self.assertIsNone(scroll_shift(anchor, frame([])))
+        self.assertIsNone(scroll_shift(anchor, frame([36, 160])))

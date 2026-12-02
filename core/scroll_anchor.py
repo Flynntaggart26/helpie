@@ -1,4 +1,4 @@
-"""Local vertical tracking for underlined text. Never persist the source frame."""
+"""Track a distinctive text patch across local frames."""
 from __future__ import annotations
 
 from io import BytesIO
@@ -29,14 +29,27 @@ def make_anchor(png, items):
         return None
 
 
-def vertical_shift(anchor, png):
+def scroll_shift(anchor, png):
     w, h, left, right, top, pattern = anchor
     with Image.open(BytesIO(png)) as im:
         if im.size != (w, h):
             return None
-        strip = im.crop((left, 0, right, h)).convert("L").tobytes()
+        pixels = im.convert("L").tobytes()
     stride = right-left
-    offset = strip.find(pattern)
-    if offset < 0 or offset % stride or strip.find(pattern, offset+1) >= 0:
-        return None
-    return (offset//stride-top)/h
+    rows = [pattern[i:i+stride] for i in range(0, len(pattern), stride)]
+    probe = max(range(len(rows)), key=lambda i: len(set(rows[i])))
+    start = 0
+    found = None
+    for _ in range(2048):
+        offset = pixels.find(rows[probe], start)
+        if offset < 0:
+            return found
+        start = offset + 1
+        x, y = offset % w, offset // w - probe
+        if x+stride > w or y < 0 or y+len(rows) > h:
+            continue
+        if all(pixels.startswith(row, (y+i)*w+x) for i, row in enumerate(rows)):
+            if found is not None:
+                return None
+            found = ((x-left)/w, (y-top)/h)
+    return None
