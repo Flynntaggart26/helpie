@@ -640,7 +640,7 @@ class App:
         return True
 
     def start_push_to_talk(self) -> None:
-        """Start one microphone turn that ends when Ctrl+H is released."""
+        """Start one microphone turn that ends when Space is released."""
         with self._push_to_talk_guard:
             if not self._push_to_talk_stop.is_set() or self._listen_lock.locked():
                 return

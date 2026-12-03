@@ -1504,13 +1504,12 @@ class Brain:
         answer = None
         annotate = source == "companion" and bool(
             VISUAL_REQUEST_RE.search(prompt or "") or SCREEN_SOLUTION_RE.search(prompt or "")
+            or re.search(r"\b(?:explain|walk me through|anlat\w*|açıkla\w*|acikla\w*)", prompt or "", re.I)
         )
         try:
             answer = self.llm.vision(
                 capture_context + (prompt or "What is on my screen right now?"), image,
                 annotate=annotate,
-                equation_layout=bool(guide_turn is None and annotate and SCREEN_SOLUTION_RE.search(prompt or "")
-                                     and not re.search(r"graph|chart|plot|grafik|geometry|geometri|çizim", prompt or "", re.I)),
             )
         finally:
             self.on_event({"type": "screen_frame_transfer", "active": False, "remote": False})

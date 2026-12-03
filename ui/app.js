@@ -158,7 +158,7 @@ function setView(view) {
   });
   if (view !== "tiny") stopTinyDashboard();
   const titles = {
-    chat: ["Chat", "Hold Ctrl + H to speak, release to send"],
+    chat: ["Chat", "Ctrl + H opens Helpie. Hold Space to talk, release to send."],
     notes: ["Notes", "Everything you asked Helpie to remember"],
     reminders: ["Reminders", "Timers that survive a restart"],
     routines: ["Routines", "Saved sequences of commands"],
@@ -2708,7 +2708,31 @@ function bind() {
     if (event.target === $("palette")) paletteClose();
   });
 
+  let spaceHeld = false;
+  let pendingPress = Promise.resolve();
+  const releaseSpace = () => {
+    if (!spaceHeld) return;
+    spaceHeld = false;
+    pendingPress = pendingPress.then(() => api("/api/listen/stop", { method: "POST" })).catch(() => {});
+  };
+  window.addEventListener("blur", releaseSpace);
+  document.addEventListener("keyup", event => {
+    if (event.code === "Space" && spaceHeld) {
+      event.preventDefault();
+      releaseSpace();
+    }
+  });
+
   document.addEventListener("keydown", (event) => {
+    if (state.view === "tiny" && event.code === "Space" && !event.ctrlKey && !event.altKey
+        && !event.metaKey && !event.shiftKey && !event.target.closest("input,textarea,button,[contenteditable=true]")) {
+      event.preventDefault();
+      if (!event.repeat && !spaceHeld) {
+        spaceHeld = true;
+        pendingPress = pendingPress.then(() => api("/api/listen/start", { method: "POST" })).catch(() => {});
+      }
+      return;
+    }
     if (event.key === "Escape" && !$("screen-region-modal").hidden) {
       closeScreenRegionPicker();
       return;
@@ -2820,8 +2844,39 @@ function updateOverlayAnnotations(payload, monitor) {
     svg.appendChild(label);
   };
 
-  for (const [itemIndex, item] of items.entries()) {
+  const mathKinds = new Set(["equation", "graph", "geometry"]);
+  const mathItems = items.filter(item => mathKinds.has(item?.kind));
+  const width = monitor.width, height = monitor.height;
+  const sheetWidth = Math.min(460, width * .47);
+  const pad = Math.min(18, sheetWidth * .08);
+  const rowHeight = item => item.kind === "equation" ? 48 : 166;
+  const naturalHeight = mathItems.reduce((total, item) => total + rowHeight(item), 44);
+  const scale = Math.min(1, height * .85 / naturalHeight);
+  const anchor = items.find(item => item?.kind === "underline");
+  const left = anchor && (anchor.x1 + anchor.x2) / 2 > .5 ? pad : width - sheetWidth - pad;
+  const top = Math.max(pad, (height - naturalHeight * scale) / 2);
+  let rowTop = top + 38 * scale;
+  if (mathItems.length) {
+    const paper = document.createElementNS(svg.namespaceURI, "rect");
+    for (const [key, value] of Object.entries({x: left, y: top, width: sheetWidth,
+      height: naturalHeight * scale, rx: 12, class: "overlay-math-paper"})) {
+      paper.setAttribute(key, String(value));
+    }
+    svg.appendChild(paper);
+    addLabel("Solution", left + pad, top + 24 * scale);
+  }
+  for (const [itemIndex, original] of items.entries()) {
+    let item = original;
     if (!item || typeof item !== "object") continue;
+    if (mathKinds.has(item.kind)) {
+      const equation = item.kind === "equation";
+      const diagramSize = Math.min(sheetWidth - 2 * pad, 120 * scale);
+      item = {...item, x: (left + pad) / width,
+        y: (rowTop + (equation ? 25 : 27) * scale) / height,
+        width: (item.kind === "geometry" ? diagramSize : sheetWidth - 2 * pad) / width,
+        height: diagramSize / height};
+      rowTop += rowHeight(item) * scale;
+    }
     const firstNode = svg.childNodes.length;
     if (item.kind === "pin" && valid(item.x) && valid(item.y)) {
       const x = item.x * monitor.width;
@@ -3049,7 +3104,7 @@ function updateOverlayAnnotations(payload, monitor) {
   for (const equation of svg.querySelectorAll(".overlay-annotation-equation")) {
     // Measure after attachment so the backing fits the actual math glyphs.
     const inset = 10;
-    const maxWidth = monitor.width - 2 * inset;
+    const maxWidth = sheetWidth - 2 * pad;
     if (maxWidth <= 0) continue;
     if (equation.getComputedTextLength() > maxWidth) {
       equation.setAttribute("textLength", String(maxWidth));
@@ -3235,7 +3290,10 @@ async function pollOverlayState() {
         }
         setCaptureIndicator(data.capture_session, !!data.screen_access_enabled, transfer);
         updateOverlayAnnotations(data.visual_annotations, monitor);
-        const point = data.pointer_echo;
+        const fallback = monitor.primary && (state === "thinking" || state === "speaking");
+        const point = data.pointer_echo || (fallback ? {
+          x: monitor.left + monitor.width / 2, y: monitor.top + monitor.height * .12,
+        } : null);
         const inMonitor = point && monitor.width > 0 && monitor.height > 0
           && point.x >= monitor.left && point.x < monitor.left + monitor.width
           && point.y >= monitor.top && point.y < monitor.top + monitor.height;

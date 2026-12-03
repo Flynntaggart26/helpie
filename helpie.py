@@ -195,30 +195,48 @@ def main() -> None:
     # Global hotkey: summon the desktop companion without opening full chat.
     push_to_talk_held = threading.Event()
 
+    companion_opened = threading.Event()
+
     def hotkey() -> None:
-        if push_to_talk_held.is_set():
-            return
-        push_to_talk_held.set()
-        app.start_push_to_talk()
         if shell.available():
-            if not shell.request("companion"):
+            if shell.request("companion"):
+                companion_opened.set()
+            else:
                 if not focus_window():
                     open_window(url)
         else:
-            open_tiny_window(url)
+            open_tiny_window(url + "?view=tiny")
 
-    def hotkey_released(_event=None) -> None:
-        if push_to_talk_held.is_set():
+    def space_event(event) -> bool:
+        if event.event_type == "up" and push_to_talk_held.is_set():
             push_to_talk_held.clear()
             app.stop_push_to_talk()
+            return False
+        if event.event_type != "down" or not companion_opened.is_set():
+            return True
+        if push_to_talk_held.is_set():
+            return False
+        if any(keyboard.is_pressed(key) for key in ("ctrl", "alt", "shift", "windows")):
+            return True
+        status = shell.live_capture_status(timeout=.15)
+        if not status or not status.get("companion_active"):
+            if status:
+                companion_opened.clear()
+            return True
+        push_to_talk_held.set()
+        app.start_push_to_talk()
+        return False
 
     try:
         import keyboard
 
         hotkey_combo = app.cfg.get("hotkey", "ctrl+h")
-        keyboard.add_hotkey(hotkey_combo, hotkey, trigger_on_release=False)
-        keyboard.on_release_key("h", hotkey_released)
-        keyboard.on_release_key("ctrl", hotkey_released)
+        def summon_async() -> None:
+            threading.Thread(target=hotkey, daemon=True).start()
+
+        keyboard.add_hotkey(hotkey_combo, summon_async, suppress=True, trigger_on_release=True)
+        if os.environ.get("HELPIE_NO_VOICE") != "1":
+            keyboard.hook_key("space", space_event, suppress=True)
     except Exception:
         print("Global hotkey could not be registered.")
 
