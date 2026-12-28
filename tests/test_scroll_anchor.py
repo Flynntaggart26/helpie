@@ -12,6 +12,16 @@ from scroll_anchor import make_anchor, scroll_shift
 
 
 class ScrollTests(unittest.TestCase):
+    def test_generated_equations_never_follow_underline(self):
+        from screen_fixtures import screen_frame
+        image, _ = screen_frame()
+        line = dict(kind="underline", x1=.1, x2=.5, y1=.3, y2=.3)
+        nearby = dict(kind="equation", x=.3, y=.35, text="x = 2")
+        distant = dict(kind="equation", x=.9, y=.9, text="x = 2")
+        self.assertIsNotNone(make_anchor(image, [line]))
+        self.assertIsNone(make_anchor(image, [line, nearby]))
+        self.assertIsNone(make_anchor(image, [line, distant]))
+
     def test_text_moves_disappears_and_has_ambiguous_duplicate(self):
         def frame(rows, x=60, zoom=False):
             image = Image.new("RGB", (400, 400), "white")

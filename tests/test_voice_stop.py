@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 import wave
@@ -21,6 +22,110 @@ import config
 
 
 class VoiceStopTests(unittest.TestCase):
+    def test_speaking_state_and_level_reset_on_end(self) -> None:
+        app = server.App.__new__(server.App)
+        app.speaker = Mock(cloud_consent=True)
+        app.bus, app.push_state = Mock(), Mock()
+        app._listening = False
+        app._on_speak_start()
+        self.assertTrue(app._speaking)
+        self.assertTrue(app._cloud_voice_active)
+        app.push_state.assert_called_with("speaking")
+        app._on_speak_level(0.6)
+        self.assertEqual(app._speech_level, 0.6)
+        app._on_speak_end()
+        self.assertFalse(app._speaking)
+        self.assertFalse(app._cloud_voice_active)
+        self.assertIsNone(app._speech_level)
+        app.push_state.assert_called_with("idle")
+
+    def test_google_transcription_preserves_languages_and_punctuation(self) -> None:
+        for language, result in (("tr-TR", "Merhaba, nasılsın?"),
+                                 ("en-US", "Hello, how are you?"),
+                                 ("tr-TR", "Merhaba, can you help?")):
+            with self.subTest(language=language, result=result):
+                recognizer = Mock()
+                recognizer.recognize_google.return_value = "  " + result + "  "
+                listener = voice.Listener.__new__(voice.Listener)
+                listener.recognizer = recognizer
+                fake_sr = types.SimpleNamespace(AudioFile=lambda source: source)
+                with patch.object(voice, "sr", fake_sr), patch.object(voice, "SPEECH_RECOGNITION_AVAILABLE", True):
+                    self.assertEqual(listener.transcribe(b"synthetic", language), result)
+                self.assertEqual(recognizer.recognize_google.call_args.kwargs["language"], language)
+
+    def test_chat_and_companion_use_same_speaker(self) -> None:
+        app = server.App.__new__(server.App)
+        app._visual_turn = threading.local()
+        app._visual_annotations_lock = threading.Lock()
+        app._visual_annotations = {}
+        app._paper_lock = threading.Lock()
+        app._paper_answers = {}
+        app._voice_turn_guard = threading.Lock()
+        app.bus, app.history, app.brain = Mock(), Mock(), Mock()
+        app.speaker = voice.Speaker.__new__(voice.Speaker)
+        app.speaker.update(voice="en-US-EmmaMultilingualNeural", rate="+10%", volume=0.5)
+        app.push_state = Mock()
+        app.brain.handle.return_value = "A reply."
+        with patch.object(app.speaker, "say") as say:
+            for source in ("chat", "companion"):
+                app._reply_turn("Hello", source, threading.Event())
+                self.assertEqual((app.speaker.voice, app.speaker.rate, app.speaker.volume),
+                                 ("en-US-EmmaMultilingualNeural", "+10%", 0.5))
+            self.assertEqual(say.call_count, 2)
+            for call in say.call_args_list:
+                self.assertEqual(call.args, ("A reply.",))
+
+    @patch.dict(os.environ, {"HELPIE_NO_VOICE": "0"})
+    def test_cancelled_synthesis_never_plays_or_highlights(self) -> None:
+        entered, finish = threading.Event(), threading.Event()
+        pygame_stub = types.ModuleType("pygame")
+        pygame_stub.mixer = Mock()
+        pygame_stub.mixer.get_init.return_value = True
+        with patch.dict(sys.modules, {"pygame": pygame_stub}), tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.mp3"
+            path.write_bytes(b"synthetic")
+            speaker = voice.Speaker(cloud_consent=True)
+            piece = Mock()
+            def synth(_text):
+                entered.set()
+                finish.wait(3)
+                return str(path)
+            try:
+                with patch.object(speaker, "_synth", side_effect=synth), \
+                     patch.object(speaker, "_play_file") as play, patch.object(speaker, "_speak_local") as local:
+                    speaker.say("First.", on_piece=piece)
+                    self.assertTrue(entered.wait(2))
+                    speaker.stop()
+                    finish.set()
+                    speaker.wait_idle(3)
+                    play.assert_not_called()
+                    local.assert_not_called()
+                    piece.assert_not_called()
+                    self.assertFalse(path.exists())
+            finally:
+                finish.set()
+                speaker.close()
+                speaker._worker.join(3)
+
+    def test_empty_and_failed_recognition_do_not_start_reply_or_dictation(self) -> None:
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                app = server.App.__new__(server.App)
+                app._no_voice = False
+                app.cfg = {"cloud_speech_consent": True, "language": "tr-TR"}
+                app._listen_lock = threading.Lock()
+                app._closing = False
+                app.bus, app.push_state, app.listener, app.brain, app.reply = Mock(), Mock(), Mock(), Mock(), Mock()
+                app.listener.listen.return_value = b"synthetic"
+                if failure:
+                    app.listener.transcribe.side_effect = RuntimeError("secret-key")
+                else:
+                    app.listener.transcribe.return_value = ""
+                app.listen("dictation")
+                app.brain.dictation.insert.assert_not_called()
+                app.reply.assert_not_called()
+                self.assertNotIn("secret-key", str(app.bus.push.call_args_list))
+
     def test_multilingual_transcription_sends_one_clip_to_groq_without_fixed_language(self) -> None:
         listener = voice.Listener.__new__(voice.Listener)
         response = Mock(status_code=200)
@@ -181,11 +286,38 @@ class VoiceStopTests(unittest.TestCase):
         levels = []
         speaker = voice.Speaker.__new__(voice.Speaker)
         speaker._stop = threading.Event()
+        speaker._speech_lock = threading.Lock()
         speaker.volume = 1.0
         speaker.on_level = levels.append
         with patch.dict(sys.modules, {"pygame": pygame_stub}), patch.object(voice.time, "sleep"):
             self.assertTrue(speaker._play_file("mock.mp3", threading.Event()))
         self.assertEqual(levels, [0.0, 1.0, None])
+
+    def test_stop_during_slow_audio_load_prevents_playback(self) -> None:
+        entered, finish = threading.Event(), threading.Event()
+        pygame_stub = types.ModuleType("pygame")
+        pygame_stub.mixer = Mock()
+        pygame_stub.mixer.get_init.return_value = (8000, -16, 1)
+        pygame_stub.mixer.Sound.return_value.get_raw.return_value = b""
+        def load(_path):
+            entered.set()
+            finish.wait(3)
+        pygame_stub.mixer.music.load.side_effect = load
+        with patch.dict(sys.modules, {"pygame": pygame_stub}):
+            speaker = voice.Speaker()
+            result = []
+            worker = threading.Thread(target=lambda: result.append(speaker._play_file("synthetic", speaker._speech_cancel)))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                speaker.stop()
+            finally:
+                finish.set()
+                worker.join(3)
+                speaker.close()
+                speaker._worker.join(3)
+            self.assertEqual(result, [False])
+            pygame_stub.mixer.music.play.assert_not_called()
 
     def test_voice_selection_endpoint_updates_shared_speaker_settings(self) -> None:
         app = Mock()
@@ -214,6 +346,7 @@ class VoiceStopTests(unittest.TestCase):
             self.assertIsNotNone(speaker._synth("Example"))
         edge.Communicate.assert_called_once_with("Example", "en-US-EmmaMultilingualNeural", rate="+0%")
 
+    @patch.dict(os.environ, {"HELPIE_NO_VOICE": "0"})
     def test_online_voice_failure_reports_local_fallback(self) -> None:
         pygame_stub = types.ModuleType("pygame")
         pygame_stub.mixer = Mock()
@@ -295,6 +428,7 @@ class VoiceStopTests(unittest.TestCase):
         self.assertIsNone(listener.listen(cancel_event=cancel))
         stream.close.assert_called_once()
 
+    @patch.dict(os.environ, {"HELPIE_NO_VOICE": "0"})
     def test_stop_during_synthesis_prevents_fallback_and_allows_next_turn(self) -> None:
         entered, finish, played = threading.Event(), threading.Event(), threading.Event()
         pygame_stub = types.ModuleType("pygame")
@@ -340,12 +474,93 @@ class VoiceStopTests(unittest.TestCase):
         speaker.volume = 0.9
         speaker.rate = "+0%"
         speaker._stop = threading.Event()
+        speaker._speech_lock = threading.RLock()
         with patch.object(voice.os, "name", "nt"), \
              patch.dict(sys.modules, {"comtypes": comtypes, "comtypes.client": client}):
             self.assertFalse(speaker._speak_local("Example", cancel))
         self.assertEqual(sapi.Speak.call_args_list[0].args, ("Example", 1))
         self.assertEqual(sapi.Speak.call_args_list[1].args, ("", 3))
         comtypes.CoUninitialize.assert_called_once()
+
+    def test_stop_during_local_voice_initialization_prevents_speak(self) -> None:
+        entered, finish = threading.Event(), threading.Event()
+        pygame_stub = types.ModuleType("pygame")
+        pygame_stub.mixer = Mock()
+        pygame_stub.mixer.get_init.return_value = True
+        comtypes = types.ModuleType("comtypes")
+        comtypes.CoInitialize, comtypes.CoUninitialize = Mock(), Mock()
+        client = types.ModuleType("comtypes.client")
+        sapi = Mock()
+        def create(_name):
+            entered.set()
+            finish.wait(3)
+            return sapi
+        client.CreateObject = Mock(side_effect=create)
+        with patch.dict(sys.modules, {"pygame": pygame_stub, "comtypes": comtypes, "comtypes.client": client}):
+            speaker = voice.Speaker()
+            result = []
+            with patch.object(voice.os, "name", "nt"):
+                worker = threading.Thread(target=lambda: result.append(speaker._speak_local("Example", speaker._speech_cancel)))
+                worker.start()
+                try:
+                    self.assertTrue(entered.wait(2))
+                    speaker.stop()
+                finally:
+                    finish.set()
+                    worker.join(3)
+            speaker.close()
+            speaker._worker.join(3)
+            self.assertEqual(result, [False])
+            sapi.Speak.assert_not_called()
+
+    def test_stop_after_dequeue_prevents_speaking_state(self) -> None:
+        pygame_stub = types.ModuleType("pygame")
+        pygame_stub.mixer = Mock()
+        pygame_stub.mixer.get_init.return_value = True
+        started, ended = Mock(), Mock()
+        with patch.dict(sys.modules, {"pygame": pygame_stub}):
+            speaker = voice.Speaker(on_start=started, on_end=ended)
+            try:
+                with patch.object(speaker, "_speak_local") as local, speaker._speech_lock:
+                    speaker._queue.put(("Example", None, speaker._speech_cancel))
+                    deadline = time.monotonic() + 2
+                    while not speaker._queue.empty() and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    self.assertTrue(speaker._queue.empty())
+                    speaker.stop()
+                speaker.wait_idle(3)
+                started.assert_not_called()
+                ended.assert_not_called()
+                local.assert_not_called()
+            finally:
+                speaker.close()
+                speaker._worker.join(3)
+
+    @patch.dict(os.environ, {"HELPIE_NO_VOICE": "0"})
+    def test_callback_failure_does_not_strand_queue_or_worker(self) -> None:
+        pygame_stub = types.ModuleType("pygame")
+        pygame_stub.mixer = Mock()
+        pygame_stub.mixer.get_init.return_value = True
+        started = Mock(side_effect=[RuntimeError("synthetic"), None])
+        ended = Mock(side_effect=RuntimeError("synthetic"))
+        errors = Mock(side_effect=RuntimeError("synthetic"))
+        played = threading.Event()
+        with patch.dict(sys.modules, {"pygame": pygame_stub}):
+            speaker = voice.Speaker(on_start=started, on_end=ended, on_error=errors)
+            try:
+                with patch.object(speaker, "_speak_local", side_effect=lambda *_: played.set() or True):
+                    speaker.say("First.")
+                    speaker.wait_idle(3)
+                    speaker.say("Second.")
+                    self.assertTrue(played.wait(2))
+                    speaker.wait_idle(3)
+                self.assertEqual(speaker._queue.unfinished_tasks, 0)
+                self.assertTrue(speaker._worker.is_alive())
+                self.assertEqual(started.call_count, 2)
+                errors.assert_called()
+            finally:
+                speaker.close()
+                speaker._worker.join(3)
 
     def test_cancel_while_transcribing_discards_result(self) -> None:
         app = server.App.__new__(server.App)

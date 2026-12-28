@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import webbrowser
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from typing import Callable, Optional
@@ -153,6 +154,14 @@ _user32.GetWindowRect.restype = wintypes.BOOL
 _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 _user32.GetWindowTextW.restype = ctypes.c_int
 _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetTopWindow.restype = wintypes.HWND
+_user32.GetTopWindow.argtypes = [wintypes.HWND]
+_user32.GetWindow.restype = wintypes.HWND
+_user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+_user32.WindowFromPoint.restype = wintypes.HWND
+_user32.WindowFromPoint.argtypes = [wintypes.POINT]
+_user32.GetAncestor.restype = wintypes.HWND
+_user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 _user32.GetMonitorInfoW.restype = wintypes.BOOL
 _user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
 _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
@@ -279,6 +288,171 @@ def foreground_window_identity() -> tuple[int, int] | None:
     hwnd = _foreground_hwnd()
     pid = _window_pid(hwnd) if hwnd else 0
     return (hwnd, pid) if pid else None
+
+
+@contextmanager
+def physical_display_coordinates():
+    """Temporarily request per-monitor coordinates on this Windows thread."""
+    previous = None
+    try:
+        set_context = _user32.SetThreadDpiAwarenessContext
+        set_context.argtypes = [ctypes.c_void_p]
+        set_context.restype = ctypes.c_void_p
+        previous = set_context(ctypes.c_void_p(-4))
+    except (AttributeError, OSError):
+        pass
+    try:
+        yield bool(previous)
+    finally:
+        if previous:
+            set_context(previous)
+
+
+def foreground_primary_display() -> tuple[str, tuple[int, int, int, int]] | None:
+    """Return the foreground window's display only when it is the primary display."""
+    with physical_display_coordinates() as physical:
+        if not physical:
+            return None
+        return _foreground_primary_display()
+
+
+def _foreground_primary_display():
+    hwnd = _foreground_hwnd()
+    return _primary_display_for_window(hwnd)
+
+
+def _primary_display_for_window(hwnd):
+    if not hwnd:
+        return None
+    try:
+        monitor = _user32.MonitorFromWindow(wintypes.HWND(hwnd), 0)
+        if not monitor:
+            return None
+        info = _MONITORINFOEX()
+        info.cbSize = ctypes.sizeof(info)
+        if not _user32.GetMonitorInfoW(monitor, ctypes.byref(info)) or not info.dwFlags & 1:
+            return None
+        rect = info.rcMonitor
+        return info.szDevice.strip(), (rect.left, rect.top, rect.right, rect.bottom)
+    except Exception:
+        return None
+
+
+def selected_window_is_available(window) -> bool:
+    """Allow the selected window or Helpie's own chat panel to have focus."""
+    if not window or len(window) != 2:
+        return False
+    hwnd, pid = window
+    try:
+        if (not _user32.IsWindowVisible(wintypes.HWND(hwnd)) or _window_pid(hwnd) != pid):
+            return False
+        foreground = foreground_window_identity()
+        if foreground == tuple(window):
+            return True
+        shell_pid = int(os.environ.get("HELPIE_SHELL_PID", "0"))
+        if not foreground or not shell_pid or foreground[1] != shell_pid:
+            return False
+        title = ctypes.create_unicode_buffer(128)
+        _user32.GetWindowTextW(wintypes.HWND(foreground[0]), title, len(title))
+        return title.value == "Helpie Chat"
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def selected_window_primary_display(window):
+    if not selected_window_is_available(window):
+        return None
+    with physical_display_coordinates() as physical:
+        return _primary_display_for_window(window[0]) if physical else None
+
+
+def region_belongs_to_window(region, target, windows):
+    """Check a region against top-level windows ordered from front to back."""
+    if not region or not target:
+        return False
+    x1, y1, x2, y2 = region
+    if x1 >= x2 or y1 >= y2:
+        return False
+    for hwnd, rect, ignored_overlay in windows:
+        if hwnd == target:
+            left, top, right, bottom = rect
+            return left <= x1 < x2 <= right and top <= y1 < y2 <= bottom
+        if ignored_overlay:
+            continue
+        left, top, right, bottom = rect
+        if left < x2 and x1 < right and top < y2 and y1 < bottom:
+            return False
+    return False
+
+
+def _is_own_overlay(hwnd, shell_pid):
+    if not shell_pid or _window_pid(hwnd) != shell_pid:
+        return False
+    title = ctypes.create_unicode_buffer(128)
+    _user32.GetWindowTextW(hwnd, title, len(title))
+    return title.value == "Helpie overlay"
+
+
+def selected_region_is_owned(window, region) -> bool:
+    """Reject regions outside the target or covered by another top-level window."""
+    if not selected_window_is_available(window):
+        return False
+    with physical_display_coordinates() as physical:
+        if not physical:
+            return False
+        try:
+            target = window[0]
+            if _user32.IsIconic(wintypes.HWND(target)):
+                return False
+            shell_pid = int(os.environ.get("HELPIE_SHELL_PID", "0"))
+            x1, y1, x2, y2 = region
+            if x1 >= x2 or y1 >= y2:
+                return False
+            # Check actual hit-test roots as well as the z-order rectangles.
+            # Child controls may belong to the selected top-level window.
+            for x in (x1, (x1+x2)//2, x2-1):
+                for y in (y1, (y1+y2)//2, y2-1):
+                    hit = _user32.WindowFromPoint(wintypes.POINT(x, y))
+                    root = _user32.GetAncestor(hit, 2) if hit else None  # GA_ROOT
+                    if root != target and not (root and _is_own_overlay(root, shell_pid)):
+                        return False
+            hwnd = _user32.GetTopWindow(None)
+            windows, seen = [], set()
+            for _ in range(2048):
+                if not hwnd or hwnd in seen:
+                    return False
+                seen.add(hwnd)
+                if _user32.IsWindowVisible(hwnd) and not _user32.IsIconic(hwnd):
+                    rect = wintypes.RECT()
+                    if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                        return False
+                    ignored = _is_own_overlay(hwnd, shell_pid)
+                    windows.append((hwnd, (rect.left, rect.top, rect.right, rect.bottom), ignored))
+                    if hwnd == target:
+                        return region_belongs_to_window(region, target, windows)
+                hwnd = _user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False
+    return False
+
+
+def display_bounds_at(x: int, y: int) -> tuple[int, int, int, int] | None:
+    """Return physical bounds for the display containing a pointer sample."""
+    try:
+        monitor_from_point = _user32.MonitorFromPoint
+        monitor_from_point.argtypes = [wintypes.POINT, wintypes.DWORD]
+        monitor_from_point.restype = wintypes.HANDLE
+        monitor = monitor_from_point(wintypes.POINT(x, y), 0)
+        if not monitor:
+            return None
+        info = _MONITORINFOEX()
+        info.cbSize = ctypes.sizeof(info)
+        if not _user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return None
+        rect = info.rcMonitor
+        return rect.left, rect.top, rect.right, rect.bottom
+    except (AttributeError, OSError, ValueError):
+        return None
 
 
 def _visible_hwnds() -> set[int]:
@@ -438,6 +612,19 @@ def open_app(name: str) -> str:
         return f"Opening {cleaned} in the background." if BACKGROUND_APPS else f"Opening {cleaned}."
     except Exception:
         return f"I could not find an app called {cleaned}."
+
+def open_desktop_app(name: str) -> bool:
+    """Request a non-activating launch without a window-management watcher."""
+    import action_policy
+    proposal = action_policy.review_desktop_step("open_app", {"app": name}, "direct")
+    key = resolve_app(name) if proposal else None
+    if not key or not BACKGROUND_APPS:
+        return False
+    info = APPS[key]
+    # The general launcher starts a watcher that can minimize windows and
+    # restore an earlier foreground window. Plans must never do either.
+    return bool(info.get("proc") and _shell_open(info["run"], show=SW_SHOWMINNOACTIVE))
+
 
 def close_app(name: str) -> str:
     key = resolve_app(name)

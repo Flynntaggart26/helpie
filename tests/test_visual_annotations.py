@@ -13,6 +13,80 @@ from visual_notes import _normalize_visual_items  # noqa: E402
 
 
 class VisualAnnotationTests(unittest.TestCase):
+    def test_late_and_repeated_explanation_spans(self):
+        import server
+        answer = "Repeated phrase. " + " ".join(f"Step {i}." for i in range(12))
+        answer += " Repeated phrase. The right slope is -3."
+        links = [("Repeated phrase.", 0), ("The right slope is -3.", 1), ("Step 9.", 2)]
+        segments = server._explanation_segments(answer, links)
+        self.assertGreater(len(segments), 8)
+        self.assertEqual([piece for piece, indices, _ in segments if 1 in indices],
+                         ["The right slope is -3."])
+        self.assertEqual([piece for piece, indices, _ in segments if 2 in indices], ["Step 9."])
+        self.assertFalse(any(0 in indices for _, indices, _ in segments))
+        self.assertLessEqual(sum(delay for _, _, delay in segments), 10.0001)
+
+    def test_reported_ambiguity_suppresses_even_well_formed_marks(self):
+        mark = {"kind": "underline", "x1": .1, "y1": .3, "x2": .5, "y2": .3}
+        for answer, extra in (("Which equation do you mean?", {}),
+                              ("There are two identical equations. Which one do you mean?", {}),
+                              ("Please choose a target.", {"ambiguous": True}),
+                              ("Hangisini istiyorsun?", {})):
+            with self.subTest(answer=answer):
+                payload = dict(version=1, items=[mark], **extra)
+                spoken, items = _parse_visual_response(answer + " [[HELPIE_VISUAL]]" + json.dumps(payload))
+                self.assertEqual(spoken, answer)
+                self.assertEqual(items, [])
+        answer, items = _parse_visual_response("The slope is -3. [[HELPIE_VISUAL]]" +
+            json.dumps({"version": 1, "items": [mark], "ambiguous": False}))
+        self.assertEqual(len(items), 1)
+
+    def test_explanation_segments_link_marks_and_cancel_late_events(self):
+        import threading
+        from unittest.mock import Mock
+        import server
+        import speech_sync
+
+        answer = "The first line rises. The right slope is -3. Done."
+        links = [("The first line rises.", 0), ("The right slope is -3.", 1)]
+        self.assertEqual([indices for _, indices, _ in server._explanation_segments(answer, links)],
+                         [[0], [1], []])
+        app = server.App.__new__(server.App)
+        app._visual_annotations_lock = threading.Lock()
+        app._visual_annotations = {"items": [{}, {}], "revision": 0,
+                                   "expires_at": float("inf")}
+        app._visual_turn = threading.local()
+        app._visual_turn.annotation_state = app._visual_annotations
+        app.speaker = Mock()
+        app.bus = Mock()
+        cancel = threading.Event()
+        plan = speech_sync.SpeechPresentation(server._explanation_segments(answer, links), [], cancel)
+        app._schedule_explanation(answer, links, cancel, plan)
+        _, advance, finish = app.speaker.say_segments.call_args.args
+        self.assertEqual(app._visual_annotations["visible_indices"], [])
+        advance(0)
+        advance(1)
+        cancel.set()
+        advance(2)
+        finish(2, True)
+        events = [call.args[0] for call in app.bus.push.call_args_list]
+        self.assertEqual([e["active_index"] for e in events], [0, 1])
+        self.assertEqual(app._visual_annotations["visible_indices"], [0, 1])
+
+    def test_image_rate_limit_is_reported_without_resending_frame(self) -> None:
+        from unittest.mock import patch
+        from llm import Brain, VisionRequestError
+
+        model = Brain(provider="openai")
+        model.openai_url = "http://localhost:1234/v1"
+        with patch("llm.requests.post") as post:
+            post.return_value.status_code = 429
+            with self.assertRaisesRegex(VisionRequestError, "request limit"):
+                model.vision("Solve the question", b"fixture", annotate=True)
+        post.assert_called_once()
+        parts = post.call_args.kwargs["json"]["messages"][-1]["content"]
+        self.assertEqual(parts[-1]["type"], "image_url")
+
     def test_line_predicted_through_text_moves_below_ink(self) -> None:
         from io import BytesIO
         from PIL import Image, ImageDraw
@@ -104,11 +178,22 @@ class VisualAnnotationTests(unittest.TestCase):
                 self.assertEqual(items, [])
 
     def test_screen_and_visual_requests_are_detected_in_english_and_turkish(self) -> None:
-        for request in ("What do you see on my screen?", "Highlight the red button",
-                        "Ekranımda ne görüyorsun?", "Şu butonu işaretle"):
+        for request in ("What do you see on my screen?", "Highlight the red button on my screen",
+                        "Ekranımda ne görüyorsun?", "Ekrandaki şu butonu işaretle"):
             with self.subTest(request=request):
                 self.assertRegex(request, SCREEN_REQUEST_RE)
+        for request in ("circle the error",):
+            with self.subTest(request=request):
+                self.assertNotRegex(request, SCREEN_REQUEST_RE)
+        for request in ("Highlight the red button", "Şu butonu işaretle"):
+            with self.subTest(request=request):
+                self.assertRegex(request, VISUAL_REQUEST_RE)
         self.assertRegex("circle the chart legend", VISUAL_REQUEST_RE)
+        for request in ("Ekranıma merhaba yazar mısın?", "Merhaba yaz ekrana",
+                        "Ekranda sonucu yaz", "Write hello on this screen"):
+            with self.subTest(request=request):
+                self.assertRegex(request, VISUAL_REQUEST_RE)
+        self.assertNotRegex("not defterine merhaba yaz", VISUAL_REQUEST_RE)
 
     def test_screen_questions_and_solutions_require_screen_reference(self) -> None:
         for request in ("ekrandaki soruyu çöz", "ekranımdaki matematik sorusunu çöz",
@@ -118,9 +203,25 @@ class VisualAnnotationTests(unittest.TestCase):
                         "Ekranımda ne görüyorsun", "ekranımdaki yazıyı oku"):
             with self.subTest(request=request):
                 self.assertRegex(request, SCREEN_REQUEST_RE)
-        for request in ("bu soruyu çöz", "solve this problem", "merhaba", "ekranı kapatınca ne olur"):
+        for request in ("bu soruyu çöz", "solve this problem", "merhaba", "ekranı kapatınca ne olur",
+                        "what is screen resolution?", "explain screen time",
+                        "what is the screen resolution?", "explain the screen time",
+                        "ekran çözünürlüğü nedir?"):
             with self.subTest(request=request):
                 self.assertNotRegex(request, SCREEN_REQUEST_RE)
+
+    def test_circle_questions_are_not_drawing_commands(self) -> None:
+        for request in ("what does the circle on my screen mean?", "ekrandaki çember ne demek",
+                        "What does the circle on this screen mean?", "ekrandaki daire ne anlama geliyor?"):
+            with self.subTest(request=request):
+                self.assertRegex(request, SCREEN_REQUEST_RE)
+                self.assertNotRegex(request, VISUAL_REQUEST_RE)
+        for request in ("circle the error on my screen", "ekrandaki hatayı daire içine al",
+                        "Could you circle the error on my screen?", "Şu butonu işaretle",
+                        "ekrandaki hatayı daire içine alır mısın?",
+                        "ekrandaki hatayı daire içine alabilir misin?"):
+            with self.subTest(request=request):
+                self.assertRegex(request, VISUAL_REQUEST_RE)
 
     def test_underline_is_bounded_and_nonzero(self) -> None:
         payload = {"version": 1, "items": [
@@ -131,6 +232,60 @@ class VisualAnnotationTests(unittest.TestCase):
         _, items = _parse_visual_response("Answer. [[HELPIE_VISUAL]]" + json.dumps(payload))
         self.assertEqual([item["kind"] for item in items], ["underline"])
         self.assertEqual(_normalize_visual_items(items), items)
+
+
+class EquationFixtureAcceptanceTests(unittest.TestCase):
+    @staticmethod
+    def frame(scale=100, scroll=0, zoom=1, hide_second=False, duplicate=False):
+        from io import BytesIO
+        from PIL import Image, ImageDraw, ImageFont
+        factor = scale / 100
+        image = Image.new("RGB", (round(800 * factor), round(450 * factor)), "white")
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=round(36 * factor * zoom))
+        positions = [(round(x * factor), round((130 - scroll) * factor)) for x in (35, 405)]
+        texts = ("y = 2x + 1", "y = -3x + 4")
+        boxes = [draw.textbbox(pos, text, font=font) for pos, text in zip(positions, texts)]
+        draw.text(positions[0], texts[0], font=font, fill="black")
+        if not hide_second:
+            draw.text(positions[1], texts[1], font=font, fill="black")
+            if duplicate:
+                draw.text((positions[1][0], positions[1][1] + round(100 * factor)),
+                          texts[1], font=font, fill="black")
+        out = BytesIO()
+        image.save(out, "PNG")
+        return out.getvalue(), boxes, image.size
+
+    def test_second_target_note_and_tracking_at_simulated_scales(self):
+        from scroll_anchor import make_anchor, scroll_shift
+        for scale in (100, 125, 150):
+            with self.subTest(scale=scale):
+                image, boxes, (w, h) = self.frame(scale)
+                left, top, right, bottom = boxes[1]
+                line = {"kind": "underline", "label": "", "x1": left / w, "x2": right / w,
+                        "y1": (bottom + 4) / h, "y2": (bottom + 4) / h}
+                note = {"kind": "equation", "x": .25, "y": .5, "text": "slope = -3"}
+                self.assertEqual(_normalize_visual_items([line, note]), [line, note])
+                self.assertGreater(line["x1"], boxes[0][2] / w)
+                anchor = make_anchor(image, [line])
+                self.assertIsNotNone(anchor)
+                self.assertEqual(scroll_shift(anchor, image), (0, 0))
+                moved, _, _ = self.frame(scale, scroll=32)
+                self.assertEqual(scroll_shift(anchor, moved), (0, -round(32 * scale / 100) / h))
+                for changed in (self.frame(scale, zoom=1.5)[0],
+                                self.frame(scale, hide_second=True)[0],
+                                self.frame(scale, duplicate=True)[0]):
+                    self.assertIsNone(scroll_shift(anchor, changed))
+
+    def test_absent_target_does_not_match_first_equation(self):
+        from scroll_anchor import make_anchor, scroll_shift
+        image, boxes, (w, h) = self.frame()
+        left, _, right, bottom = boxes[1]
+        line = {"kind": "underline", "x1": left / w, "x2": right / w,
+                "y1": (bottom + 4) / h, "y2": (bottom + 4) / h}
+        anchor = make_anchor(image, [line])
+        self.assertIsNotNone(anchor)
+        self.assertIsNone(scroll_shift(anchor, self.frame(hide_second=True)[0]))
 
 
 if __name__ == "__main__":

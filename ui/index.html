@@ -51,12 +51,16 @@
       <header class="main-head">
         <div>
           <h1 id="view-title">Chat</h1>
-          <p id="view-sub">Ctrl + H opens Helpie. Hold Space to talk, release to send.</p>
+          <p id="view-sub">Press Ctrl + H to open Helpie. Hold Ctrl + Alt + Space to talk. Release any key in the shortcut to send.</p>
         </div>
         <div class="head-right">
           <div class="status-pill" id="status-pill"><span class="pulse"></span><span id="status-text">starting</span></div>
         </div>
       </header>
+      <div class="desktop-task-bar" id="desktop-task-bar" hidden>
+        <span id="desktop-task-label" role="status" aria-live="polite"></span>
+        <button class="ghost" id="desktop-task-stop" type="button">Stop</button>
+      </div>
 
       <section class="view active" id="view-chat">
         <div class="banner" id="update-banner" hidden>
@@ -65,6 +69,11 @@
         </div>
 
         <div class="messages" id="messages" role="log" aria-live="polite" aria-label="Conversation"></div>
+        <div id="chat-recalled-lesson" class="hint" hidden>
+          <span id="chat-recalled-title"></span>
+          <button class="ghost" id="chat-lesson-reopen" type="button">Reopen</button>
+          <button class="ghost" id="chat-lesson-forget" type="button">Forget link</button>
+        </div>
 
         <div class="composer" role="search">
           <button class="mic-btn" id="mic-btn" title="Listen" aria-label="Start listening">
@@ -131,6 +140,8 @@
           </div>
           <label class="visual-note-title-label" for="visual-note-title">Title</label>
           <input class="visual-note-title" id="visual-note-title" type="text" maxlength="120" placeholder="Untitled visual note" />
+          <label class="visual-note-title-label" for="visual-note-body">Note text</label>
+          <textarea id="visual-note-body" class="visual-note-body" maxlength="8000" rows="4" placeholder="Add text to this note"></textarea>
           <div class="visual-note-toolbar">
             <label for="visual-note-tool">Tool</label>
             <select id="visual-note-tool"><option value="draw">Draw</option><option value="geometry">Move geometry</option></select>
@@ -139,7 +150,7 @@
               <option value="#55d6ff">Cyan</option>
               <option value="#f59e0b">Amber</option>
               <option value="#f472b6">Pink</option>
-              <option value="#f8fafc">White</option>
+              <option value="#f8fafc">Ink</option>
             </select>
             <label for="visual-note-size">Size</label>
             <input id="visual-note-size" type="range" min="1" max="20" value="4" aria-label="Pen size" />
@@ -201,17 +212,46 @@
 
       <section class="view" id="view-commands">
         <div class="panel">
+          <h2>Desktop task</h2>
+          <p class="muted">Build up to eight steps. Review the exact targets before starting. Drafting requires a verified window and an empty, focused document field.</p>
+          <form id="desktop-plan-form">
+            <fieldset id="desktop-plan-fields">
+              <div id="desktop-plan-steps"></div>
+              <p class="page-help">Drafts include a window check in the preview. After approval, focus the named empty editor within 12 seconds. Press Esc to stop.</p>
+              <button class="ghost" id="desktop-plan-add" type="button">Add step</button>
+              <button class="primary" type="submit">Preview task</button>
+            </fieldset>
+          </form>
+          <form id="desktop-model-form">
+            <fieldset id="desktop-model-fields">
+              <label for="desktop-model-request">Ask the configured AI for an application plan</label>
+              <input id="desktop-model-request" required maxlength="300" placeholder="Open Notepad then Calculator">
+              <p class="muted">Only reviewed app names are sent to your configured provider. Review and approve the proposal separately.</p>
+              <button class="ghost" type="submit">Request AI proposal</button>
+            </fieldset>
+          </form>
+          <div id="desktop-plan-review" hidden>
+            <h3>Review desktop task</h3>
+            <pre id="desktop-plan-preview"></pre>
+            <button class="primary" id="desktop-plan-confirm" type="button">Approve and start</button>
+            <button class="ghost" id="desktop-plan-cancel" type="button">Cancel</button>
+          </div>
+          <p class="muted" id="desktop-plan-message" aria-live="polite"></p>
+        </div>
+        <div class="panel">
           <h2>Action safety</h2>
           <p class="muted">Web searches, opening links, closing apps, saving screenshots, deleting all notes or reminders, deleting memories or routines, and changing computer power require a separate confirmation that expires after 60 seconds. File organization is preview-only. Opening files by partial name, typing into other apps, multi-step chat plans and plugin changes are unavailable until their targets can be reviewed. Routines run only approved local steps.</p>
         </div>
         <div class="panel">
           <h2>Review open windows</h2>
-          <p class="muted">List visible windows locally, then inspect button names in a chosen window. No window contents are sent to a provider; inspection never clicks or types.</p>
+          <p class="muted">List visible windows locally and review a single button or empty text field. Focus the intended empty field in its app before reviewing it. After confirming, use Alt+Tab to switch to the selected window within 10 seconds. Other keys, mouse clicks, Escape or Stop cancel the action. Controls may be unavailable in some apps.</p>
           <button class="ghost" id="window-review-start" type="button">List open windows</button>
           <p class="muted" id="window-review-status" aria-live="polite">Window titles are listed only when requested.</p>
           <ol id="window-review-results"></ol>
-          <p class="muted" id="window-inspect-status" aria-live="polite">Select a listed window to inspect its buttons.</p>
+          <p class="muted" id="window-inspect-status" aria-live="polite">Select a listed window to review its controls.</p>
           <ol id="window-inspect-results"></ol>
+          <p class="muted" id="desktop-action-status" aria-live="polite">No desktop action is armed.</p>
+          <button class="ghost" id="desktop-action-stop" type="button" hidden>Stop desktop action</button>
         </div>
         <div class="panel">
           <h2>Review files</h2>
@@ -330,7 +370,7 @@
                 <option value="provider-gemini">AI Providers · Gemini</option>
                 <option value="provider-ollama">AI Providers · Ollama</option>
                 <option value="provider-custom">AI Providers · Custom OpenAI</option>
-                <option value="plugins">Plugins</option>
+                <option value="plugins">Integrations</option>
                 <option value="shortcuts">Shortcuts</option>
                 <option value="about">About</option>
               </select>
@@ -343,6 +383,9 @@
               </button>
               <button class="settings-nav-item" data-page="voice">
                 <span class="sico">◈</span><span class="slabel">Voice</span><span class="caret">›</span>
+              </button>
+              <button class="settings-nav-item" data-page="learning">
+                <span class="sico">▧</span><span class="slabel">Learning</span><span class="caret">›</span>
               </button>
               <button class="settings-nav-item" data-page="wakeword">
                 <span class="sico">🎤</span><span class="slabel">Wake Word</span><span class="caret">›</span>
@@ -360,7 +403,7 @@
               </div>
 
               <button class="settings-nav-item" data-page="plugins">
-                <span class="sico">▦</span><span class="slabel">Plugins</span><span class="caret">›</span>
+                <span class="sico">▦</span><span class="slabel">Integrations</span><span class="caret">›</span>
               </button>
               <button class="settings-nav-item" data-page="activity">
                 <span class="sico">◔</span><span class="slabel">Activity</span><span class="caret">›</span>
@@ -418,6 +461,16 @@
 
                 <div class="split-row">
                   <div class="split-text">
+                    <span class="split-label">Suggest next steps</span>
+                    <span class="split-desc">Offer a quiet, optional link to review a lesson after an answer. Off by default.</span>
+                  </div>
+                  <div class="split-control">
+                    <label class="switch"><input type="checkbox" id="set-suggest-next" aria-label="Suggest next steps" /><span class="track"></span></label>
+                  </div>
+                </div>
+
+                <div class="split-row">
+                  <div class="split-text">
                     <span class="split-label">Listen on startup</span>
                     <span class="split-desc">Start listening as soon as Helpie opens.</span>
                   </div>
@@ -467,6 +520,43 @@
                 </div>
               </section>
 
+              <section class="settings-page" data-page="learning">
+                <p class="page-lead">Choose how Helpie explains and presents verified math lessons.</p>
+                <fieldset class="learning-options">
+                  <legend>Explanation level</legend>
+                  <button type="button" class="learning-choice" data-learning-field="level" data-value="standard"><span class="learning-pixel" aria-hidden="true">▦</span>Standard</button>
+                  <button type="button" class="learning-choice" data-learning-field="level" data-value="beginner"><span class="learning-pixel" aria-hidden="true">▤</span>Beginner</button>
+                  <button type="button" class="learning-choice" data-learning-field="level" data-value="advanced"><span class="learning-pixel" aria-hidden="true">▥</span>Advanced</button>
+                </fieldset>
+                <fieldset class="learning-options">
+                  <legend>Detail</legend>
+                  <button type="button" class="learning-choice" data-learning-field="detail" data-value="guided"><span class="learning-pixel" aria-hidden="true">▤</span>Guided</button>
+                  <button type="button" class="learning-choice" data-learning-field="detail" data-value="brief"><span class="learning-pixel" aria-hidden="true">▪</span>Brief</button>
+                </fieldset>
+                <fieldset class="learning-options">
+                  <legend>Paper</legend>
+                  <button type="button" class="learning-choice" data-learning-field="paper" data-value="lined"><span class="learning-pixel" aria-hidden="true">▤</span>Lined</button>
+                  <button type="button" class="learning-choice" data-learning-field="paper" data-value="sticky"><span class="learning-pixel" aria-hidden="true">▣</span>Sticky note</button>
+                </fieldset>
+                <fieldset class="learning-options">
+                  <legend>Motion</legend>
+                  <button type="button" class="learning-choice" data-learning-field="motion" data-value="system"><span class="learning-pixel" aria-hidden="true">◫</span>Follow system</button>
+                  <button type="button" class="learning-choice" data-learning-field="motion" data-value="reduced"><span class="learning-pixel" aria-hidden="true">▪</span>Reduced</button>
+                </fieldset>
+                <div class="learning-preview" id="learning-preview" aria-live="polite">
+                  <strong>Example lesson</strong>
+                  <div class="learning-preview-equation">2x + 3 = 11</div>
+                  <p id="learning-example"></p>
+                  <p id="learning-example-detail">Apply the same operation to both sides.</p>
+                  <div class="learning-preview-equation">x = 4</div>
+                </div>
+                <div class="learning-actions">
+                  <button type="button" class="ghost" id="learning-cancel">Cancel changes</button>
+                  <button type="button" class="ghost" id="learning-reset">Reset learning</button>
+                </div>
+                <p class="page-help">Save settings to apply these preferences. Reset changes only Learning preferences.</p>
+              </section>
+
               <!-- ------------------------------- Voice ------------------------------- -->
               <section class="settings-page" data-page="voice">
                 <p class="page-lead">Input device, recognition language and the voice Helpie answers with.</p>
@@ -509,6 +599,16 @@
 
                 <div class="split-row">
                   <div class="split-text">
+                    <span class="split-label">Remember lessons in chats</span>
+                    <span class="split-desc">Off by default. When enabled, you can choose to link a saved paper card to its chat. Turning this off removes all lesson links and keeps your notebook.</span>
+                  </div>
+                  <div class="split-control">
+                    <label class="switch"><input type="checkbox" id="set-lesson-memory" /><span class="track"></span></label>
+                  </div>
+                </div>
+
+                <div class="split-row">
+                  <div class="split-text">
                     <span class="split-label">Allow full chat to read your screen</span>
                     <span class="split-desc">Off by default. Each screen question opens the Windows picker so you choose a display or app window. Only the selected frame is sent to the chosen model.</span>
                   </div>
@@ -519,8 +619,8 @@
 
                 <div class="split-row">
                   <div class="split-text">
-                    <span class="split-label">Allow local live view in the Ctrl + H companion</span>
-                    <span class="split-desc">Off by default. Requires the screen permission above. While the companion is open, Helpie captures the primary display locally and keeps only its newest reduced frame in memory. A frame goes to your selected model only when you explicitly ask about the screen. Closing the companion or turning this off stops capture and clears the frame.</span>
+                    <span class="split-label">Allow on-demand screen access in the Ctrl + H companion</span>
+                    <span class="split-desc">Off by default. Requires the screen permission above. Helpie captures the primary display once when you explicitly ask about it or close a selection loop while holding Ctrl+Alt+Space. Only the selected area is kept for a loop. Screen content is sent to your chosen model only for a related request. Closing the companion or turning this off clears the selection.</span>
                   </div>
                   <div class="split-control">
                     <label class="switch"><input type="checkbox" id="set-companion-live-view" /><span class="track"></span></label>
@@ -533,7 +633,7 @@
                     <option value="picker">Choose with Windows picker each time</option>
                     <option value="region">Crop a saved region from each pick</option>
                   </select>
-                  <p class="page-help">This picker setting is for screen questions in the full chat. Companion capture stays on the primary display, locally, and sends a single recent frame only after you ask about the screen.</p>
+                  <p class="page-help">This picker setting is for screen questions in the full chat. The companion captures the primary display on request and uses only the selected crop for a traced area.</p>
                 </div>
 
                 <div class="form-block" id="screen-region-block" hidden>
@@ -715,6 +815,7 @@
 
               <!-- ------------------------------ Plugins ------------------------------ -->
               <section class="settings-page" data-page="plugins">
+                <p class="page-lead">Connect GitHub or Notion below, then ask “search connected apps for design”. Use “open result 1” to view a match in your browser.</p>
                 <p class="page-lead">
                   Plugins start disabled, and this build only allows reviewed bundled plugins to run. Unreviewed additions are blocked. Enabling an allowed plugin runs its Python code with Helpie’s user-level access to files, network, and other app resources until you disable it or exit Helpie. Plugins are not sandboxed. Manifest permissions limit only Helpie’s plugin helper API; they cannot restrict plugin code.
                 </p>
@@ -759,11 +860,18 @@
               <!-- ----------------------------- Shortcuts ----------------------------- -->
               <section class="settings-page" data-page="shortcuts">
                 <p class="page-lead">Keyboard shortcuts that work anywhere in Windows.</p>
+                <div class="split-row">
+                  <div class="split-text">
+                    <span class="split-label">Dictate into the focused field</span>
+                    <span class="split-desc">Press once, speak, then pause to insert. To revise, focus the unchanged field containing your last dictation and ask the companion “Shorten my last dictation”.</span>
+                  </div>
+                  <div class="split-control"><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F9</kbd></div>
+                </div>
 
                 <div class="split-row">
                   <div class="split-text">
                     <span class="split-label">Talk to Helpie</span>
-                    <span class="split-desc">Opens the companion. Hold Space to talk and release to send.</span>
+                    <span class="split-desc">Open the companion, then hold Ctrl + Alt + Space to talk. Release any key in the shortcut to send.</span>
                   </div>
                   <div class="split-control"><kbd>Ctrl</kbd><span class="kbd-plus">+</span><kbd>H</kbd></div>
                 </div>
@@ -868,10 +976,20 @@
     </section>
   </div>
 
-  <div class="toast" id="toast" hidden></div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
   <script src="geometry-edit.js"></script>
   <script src="note-pdf.js"></script>
+  <script src="geometry-plot.js"></script>
+  <script src="note-2d.js"></script>
+  <script src="scene-view.js"></script>
+  <script src="note-3d.js"></script>
   <script src="note-svg.js"></script>
+  <script src="lesson-controls.js"></script>
+  <script src="profile-preview.js"></script>
+  <script src="note-card.js"></script>
+  <script src="focus-marks.js"></script>
+  <script src="suggestion-view.js"></script>
+  <script src="desktop-progress.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

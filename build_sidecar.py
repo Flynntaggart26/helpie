@@ -25,18 +25,21 @@ SIDECAR = ROOT / "src-tauri" / "sidecar" / "helpie-core"
 
 sys.path.insert(0, str(ROOT))
 from build_exe import (  # noqa: E402
+    CORE_RUNTIME_FILES,
     HIDDEN_IMPORTS,
     PLUGIN_RUNTIME_FILES,
     REVIEWED_BUNDLED_PLUGINS,
+    UI_RUNTIME_FILES,
     assert_no_local_state,
+    assert_porcupine_data,
 )
 
 # Everything the app reads at runtime. `data/` is deliberately absent: it holds
 # the user's settings and encrypted API key and must never ship in a build.
 DATA_FILES = [
     ("VERSION", "."),
-    ("ui", "ui"),
-    ("core", "core"),
+    *((f"ui/{name}", "ui") for name in UI_RUNTIME_FILES),
+    *((f"core/{name}", "core") for name in CORE_RUNTIME_FILES),
     ("requirements.txt", "."),
 ]
 
@@ -114,13 +117,14 @@ def main() -> None:
     for module in HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", module])
     # pvporcupine ships native DLLs that PyInstaller won't find via hidden-import
-    cmd.extend(["--collect-binaries", "pvporcupine"])
+    cmd.extend(["--collect-binaries", "pvporcupine", "--collect-data", "pvporcupine"])
     for module in EXCLUDES:
         cmd.extend(["--exclude-module", module])
     for src, dest in DATA_FILES:
         path = ROOT / src
-        if path.exists():
-            cmd.extend(["--add-data", f"{path};{dest}"])
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing runtime asset: {path}")
+        cmd.extend(["--add-data", f"{path};{dest}"])
 
     # Include plugin code/manifests only; exclude source-tree runtime data.
     for plugin_id in sorted(REVIEWED_BUNDLED_PLUGINS):
@@ -144,6 +148,7 @@ def main() -> None:
         print(f"Sidecar build produced no exe in {built}")
         sys.exit(1)
     assert_no_local_state(built)
+    assert_porcupine_data(built)
 
     for _ in range(6):
         shutil.rmtree(output_dir, ignore_errors=True)
@@ -154,6 +159,7 @@ def main() -> None:
 
     saved = prune(output_dir)
     assert_no_local_state(output_dir)
+    assert_porcupine_data(output_dir)
 
     total = sum(f.stat().st_size for f in output_dir.rglob("*") if f.is_file())
     print(

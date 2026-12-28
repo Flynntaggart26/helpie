@@ -9,6 +9,7 @@ import os
 import queue
 import re
 import tempfile
+import textwrap
 import threading
 import time
 from collections import deque
@@ -457,7 +458,7 @@ class Speaker:
         self.on_level = on_level
         self._queue: "queue.Queue[Optional[tuple[str, Optional[Callable[[str], None]], threading.Event]]]" = queue.Queue()
         self._stop = threading.Event()
-        self._speech_lock = threading.Lock()
+        self._speech_lock = threading.RLock()
         self._speech_cancel = threading.Event()
         self._busy = False
         self._cloud_failure_reported = False
@@ -474,8 +475,9 @@ class Speaker:
         if volume is not None:
             self.volume = float(volume)
         if cloud_consent is not None:
+            was_cloud = self.cloud_consent
             self.cloud_consent = bool(cloud_consent)
-            if not self.cloud_consent:
+            if was_cloud and not self.cloud_consent:
                 self.stop()
 
     def say(self, text: str, on_piece: Optional[Callable[[str], None]] = None) -> None:
@@ -488,13 +490,47 @@ class Speaker:
         if on_piece:
             pieces = [chunk for part in re.split(r"(?<=[.!?…])\s+", text[:800])
                       for chunk in self._split(part, limit=220)]
+        self._enqueue([(piece, on_piece) for piece in pieces])
+
+    def say_segments(self, pieces, on_start, on_finish=None) -> bool:
+        """Queue pre-associated segments. Callbacks follow playback, including failures."""
+        if os.environ.get("HELPIE_NO_VOICE") == "1" or not pieces or self._stop.is_set():
+            return False
+        entries = self._segment_entries(pieces, on_start, on_finish)
+        return self._enqueue(entries) if entries else False
+
+    @staticmethod
+    def _segment_entries(pieces, on_start, on_finish=None):
+        """Split long speech while keeping one start and finish per presentation index."""
+        entries = []
+        for index, piece in enumerate(pieces):
+            if not isinstance(piece, str) or not piece.strip() or len(piece) > 4096:
+                return []
+            chunks = textwrap.wrap(piece, width=220)
+            result = [True]
+            for part, chunk in enumerate(chunks):
+                def callback(_text, index=index):
+                    on_start(index)
+
+                def finished(success, index=index, result=result, last=part == len(chunks) - 1):
+                    result[0] = result[0] and success
+                    if last and on_finish:
+                        on_finish(index, result[0])
+
+                entries.append((chunk, callback if part == 0 else None, finished))
+        return entries
+
+    def _enqueue(self, entries) -> bool:
         with self._speech_lock:
             if self._stop.is_set():
-                return
+                return False
             self._cloud_failure_reported = False
             cancel = self._speech_cancel
-            for piece in pieces:
-                self._queue.put((piece, on_piece, cancel))
+            for entry in entries:
+                piece, callback = entry[:2]
+                finish = entry[2] if len(entry) > 2 else None
+                self._queue.put((piece, callback, cancel, finish))
+            return True
 
     def stop(self) -> None:
         with self._speech_lock:
@@ -506,13 +542,15 @@ class Speaker:
                     self._queue.task_done()
                 except queue.Empty:
                     break
-        try:
-            import pygame
+            if os.environ.get("HELPIE_NO_VOICE") == "1":
+                return
+            try:
+                import pygame
 
-            if pygame.mixer.get_init():
-                pygame.mixer.music.stop()
-        except Exception:
-            pass
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.stop()
+            except Exception:
+                pass
 
     def wait_idle(self, timeout: float = 30.0) -> None:
         end = time.monotonic() + timeout
@@ -557,7 +595,7 @@ class Speaker:
         except Exception:
             return None
 
-    def _speak_local(self, text: str, cancel: threading.Event) -> bool:
+    def _speak_local(self, text: str, cancel: threading.Event, on_play=None) -> bool:
         """Speak through the installed Windows voice without sending text online."""
         if os.name != "nt":
             return False
@@ -574,9 +612,14 @@ class Speaker:
                 except (TypeError, ValueError):
                     rate = 0.0
                 voice.Rate = max(-10, min(10, round(rate / 10)))
-                if cancel.is_set():
-                    return False
-                voice.Speak(text, 1)  # SVSFlagsAsync: keep COM on this worker thread.
+                with self._speech_lock:
+                    if cancel.is_set() or self._stop.is_set():
+                        return False
+                    voice.Speak(text, 1)  # SVSFlagsAsync: keep COM on this worker thread.
+                # Presentation callbacks may enqueue or stop playback. Do not
+                # invoke them while holding the speaker lock.
+                if on_play:
+                    on_play()
                 while not voice.WaitUntilDone(50):
                     if cancel.is_set() or self._stop.is_set():
                         voice.Speak("", 3)  # SVSFPurgeBeforeSpeak | SVSFlagsAsync.
@@ -587,10 +630,12 @@ class Speaker:
         except Exception:
             return False
 
-    def _play_file(self, path: str, cancel: threading.Event) -> bool:
+    def _play_file(self, path: str, cancel: threading.Event, on_play=None) -> bool:
         try:
             import pygame
 
+            if cancel.is_set() or self._stop.is_set():
+                return False
             if not pygame.mixer.get_init():
                 pygame.mixer.init(frequency=44100)
             if cancel.is_set():
@@ -608,7 +653,12 @@ class Speaker:
                 samples = None
             pygame.mixer.music.load(path)
             pygame.mixer.music.set_volume(max(0.0, min(1.0, self.volume)))
-            pygame.mixer.music.play()
+            with self._speech_lock:
+                if cancel.is_set() or self._stop.is_set():
+                    return False
+                pygame.mixer.music.play()
+            if on_play:
+                on_play()
             while pygame.mixer.music.get_busy():
                 if self._stop.is_set() or cancel.is_set():
                     pygame.mixer.music.stop()
@@ -630,35 +680,44 @@ class Speaker:
                 self.on_level(None)
 
     def _run(self) -> None:
-        try:
-            import pygame
-
-            if not pygame.mixer.get_init():
-                pygame.mixer.init(frequency=44100)
-        except Exception:
-            pass
-
         while not self._stop.is_set():
             entry = self._queue.get()
             if entry is None:
                 self._queue.task_done()
                 break
-            text, on_piece, cancel = entry
-            if cancel.is_set():
-                self._queue.task_done()
-                continue
-            self._busy = True
+            text, on_piece, cancel = entry[:3]
+            on_finish = entry[3] if len(entry) > 3 else None
+            started = False
+            spoken = False
+
+            def playback_started():
+                nonlocal started
+                if not started and not cancel.is_set() and not self._stop.is_set():
+                    started = True
+                    if on_piece:
+                        try:
+                            on_piece(text)
+                        except Exception:
+                            pass  # Presentation callbacks must not interrupt playback.
+            with self._speech_lock:
+                if cancel.is_set() or self._stop.is_set():
+                    self._queue.task_done()
+                    continue
+                self._busy = True
             try:
-                if self.on_start:
-                    self.on_start()
-                spoken = False
+                with self._speech_lock:
+                    if cancel.is_set() or self._stop.is_set():
+                        continue
+                    if self.on_start:
+                        self.on_start()
+                if cancel.is_set() or self._stop.is_set():
+                    continue
                 if self.cloud_consent:
                     path = self._synth(text)
                     if path:
                         try:
-                            if on_piece and not cancel.is_set():
-                                on_piece(text)
-                            spoken = self._play_file(path, cancel)
+                            if not cancel.is_set() and not self._stop.is_set():
+                                spoken = self._play_file(path, cancel, playback_started)
                         finally:
                             try:
                                 os.remove(path)
@@ -666,23 +725,36 @@ class Speaker:
                                 pass
                     if spoken:
                         self._cloud_failure_reported = False
-                    elif not cancel.is_set() and not self._stop.is_set() and not self._cloud_failure_reported:
+                    elif not started and not cancel.is_set() and not self._stop.is_set() and not self._cloud_failure_reported:
                         self._cloud_failure_reported = True
                         if self.on_error:
                             self.on_error("The selected online voice is unavailable. Using the default Windows voice instead. Check your connection and voice settings.")
-                if not spoken and not cancel.is_set() and not self._stop.is_set():
-                    if on_piece:
-                        on_piece(text)
-                    spoken = self._speak_local(text, cancel)
+                if not spoken and not started and not cancel.is_set() and not self._stop.is_set():
+                    spoken = self._speak_local(text, cancel, playback_started)
                 if not spoken and not cancel.is_set() and not self._stop.is_set() and self.on_error:
                     self.on_error(
                         "I could not play a spoken reply. Check Windows audio output and the Voice settings."
                     )
+            except Exception:
+                # A UI callback must not strand the queue or kill the worker.
+                if self.on_error and not cancel.is_set() and not self._stop.is_set():
+                    try:
+                        self.on_error("I could not play a spoken reply. Check Windows audio output and the Voice settings.")
+                    except Exception:
+                        pass
             finally:
+                if on_finish and not cancel.is_set() and not self._stop.is_set():
+                    try:
+                        on_finish(spoken)
+                    except Exception:
+                        pass
                 self._busy = False
                 self._queue.task_done()
                 if self._queue.empty() and self.on_end:
-                    self.on_end()
+                    try:
+                        self.on_end()
+                    except Exception:
+                        pass
 
     def close(self) -> None:
         self._stop.set()

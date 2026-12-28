@@ -8,11 +8,9 @@ class Plugin:
     def __init__(self):
         self.api = None
         self._base_url = "https://api.github.com"
-        self._headers = None
 
     def init(self, api):
         self.api = api
-        self._load_headers()
         api.register_command(
             "list_issues",
             self.list_issues,
@@ -60,18 +58,17 @@ class Plugin:
     def shutdown(self):
         print("[GitHub] Plugin unloaded")
 
-    def _load_headers(self):
-        settings = self._get_settings()
+    def _load_headers(self, settings=None):
+        settings = self._get_settings() if settings is None else settings
         token = settings.get("token", "")
         if token:
-            self._headers = {
+            return {
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
                 "Content-Type": "application/json"
             }
-        else:
-            self._headers = None
+        return None
 
     def _get_settings(self) -> dict:
         return {
@@ -80,20 +77,27 @@ class Plugin:
             "default_repo": self.api.get_setting("default_repo", ""),
         }
 
-    def _gh_request(self, method: str, endpoint: str, json_data: dict = None, params: dict = None) -> dict:
-        if not self._headers:
+    def _gh_request(self, method: str, endpoint: str, json_data: dict = None, params: dict = None,
+                    settings=None, authorize=None) -> dict:
+        headers = self._load_headers(settings)
+        if not headers:
             return {"error": "Not authenticated. Set GitHub token in Settings."}
         import requests
         url = f"{self._base_url}{endpoint}"
         try:
-            resp = requests.request(method, url, headers=self._headers, json=json_data, params=params, timeout=15)
+            if authorize is not None and not authorize():
+                return {"error": "GitHub connection changed."}
+            resp = requests.request(method, url, headers=headers, json=json_data, params=params,
+                                    timeout=15, allow_redirects=False)
             if resp.status_code == 401:
                 return {"error": "Invalid token"}
             if resp.status_code == 403:
                 return {"error": "Rate limited or forbidden"}
+            if not 200 <= resp.status_code < 300:
+                return {"error": f"GitHub returned HTTP {resp.status_code}."}
             return {"status": resp.status_code, "json": resp.json() if resp.content else {}}
-        except Exception as e:
-            return {"error": str(e)}
+        except Exception:
+            return {"error": "GitHub request failed. Check the connection and settings."}
 
     def _resolve_repo(self, args: dict = None) -> tuple:
         owner = (args or {}).get("owner", "").strip() or self._get_settings().get("default_owner", "")
@@ -191,25 +195,25 @@ class Plugin:
             return f"PR created: #{result['json'].get('number')} - {title}"
         return f"Failed: {result['json']}"
 
+    def search_links(self, query, *, settings=None, authorize=None):
+        import re
+        result = self._gh_request("GET", "/search/repositories", params={"q": query, "per_page": 10, "sort": "stars", "order": "desc"}, settings=settings, authorize=authorize)
+        if result.get("status") != 200:
+            raise ValueError("GitHub search failed. Check the token, connection and request limit.")
+        return [(name, f"https://github.com/{name}", f"⭐{repo.get('stargazers_count', 0)} - {(repo.get('description') or '')[:80]}")
+                for repo in result["json"].get("items", [])[:10]
+                if re.fullmatch(r"[\w.-]+/[\w.-]+", name := repo.get("full_name", ""), re.ASCII)
+                and not any(part in {".", ".."} for part in name.split("/"))]
+
     def search_repos(self, args: dict = None) -> str:
         query = (args or {}).get("query", "").strip()
         if not query:
             return "Query required. Try 'github search language:python stars:>1000'."
-        result = self._gh_request("GET", "/search/repositories", params={"q": query, "per_page": 10, "sort": "stars", "order": "desc"})
-        if "error" in result:
-            return f"Error: {result['error']}"
-        if result.get("status") != 200:
-            return f"Error: {result['json']}"
-        repos = result["json"].get("items", [])
-        if not repos:
-            return "No repositories found."
-        lines = [f"🔍 Found {result['json'].get('total_count', 0)} repositories:"]
-        for i, repo in enumerate(repos[:10], 1):
-            name = repo.get("full_name", "")
-            stars = repo.get("stargazers_count", 0)
-            desc = repo.get("description", "")[:80]
-            lines.append(f"  {i+1}. {name} ⭐{stars} - {desc}")
-        return "\n".join(lines)
+        try:
+            links = self.search_links(query)
+        except ValueError as error:
+            return str(error)
+        return "\n".join(f"{i}. {name} {detail}" for i, (name, _, detail) in enumerate(links, 1)) or "No repositories found."
 
     def get_repo(self, args: dict = None) -> str:
         owner, repo = self._resolve_repo(args)

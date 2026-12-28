@@ -1,4 +1,5 @@
 const $ = (id) => document.getElementById(id);
+let learningPreview;
 
 const state = {
   settings: {},
@@ -8,6 +9,9 @@ const state = {
   languages: [],
   lastEvent: 0,
   busy: false,
+  chatClosing: false,
+  chatHidden: false,
+  chatCloseGeneration: 0,
   update: null,
   view: "chat",
   chats: [],
@@ -33,13 +37,14 @@ const state = {
 
 const SETTINGS_PAGES = {
   general: ["General"],
+  learning: ["Learning"],
   voice: ["Voice"],
   wakeword: ["Wake Word"],
   "provider-active": ["AI Providers", "Active provider"],
   "provider-gemini": ["AI Providers", "Gemini"],
   "provider-ollama": ["AI Providers", "Ollama"],
   "provider-custom": ["AI Providers", "Custom OpenAI"],
-  plugins: ["Plugins"],
+  plugins: ["Integrations"],
   activity: ["Activity"],
   shortcuts: ["Shortcuts"],
   about: ["About"],
@@ -123,17 +128,72 @@ function escapeHtml(text) {
   });
 }
 
+const nextSuggestion = globalThis.HelpieSuggestion.createSuggestionView(
+  document,
+  () => ({enabled: state.settings.suggest_next === true && !state.chatHidden, thread: state.currentChat}),
+  async ({kind, response_id, note_id, thread}) => {
+    try {
+      const path = kind === "lesson" ? "/api/note-cards/open" : "/api/recall/reopen";
+      const target = kind === "lesson" ? {response_id} : {note_id, thread};
+      await api(path, {method:"POST", body:JSON.stringify(target)});
+    } catch (_) { toast("Could not open the card."); }
+  },
+  async () => {
+    try {
+      const data = await api("/api/settings", {method:"POST", body:JSON.stringify({suggest_next:false})});
+      state.settings = data.settings;
+      applySettings();
+    } catch (_) { toast("Could not turn off suggestions."); }
+  }
+);
+
+window.helpieChatReopened = () => {
+  state.chatHidden = false;
+  nextSuggestion.clear();
+};
+
+async function closeChatPanel() {
+  if (state.chatClosing) return;
+  state.chatClosing = true;
+  state.chatHidden = true;
+  state.chatCloseGeneration++;
+  nextSuggestion.clear();
+  try {
+    const result = await api("/api/window", {method: "POST", body: JSON.stringify({target: "hide-chat"})});
+    if (!result.ok) throw new Error("Window unavailable");
+  } catch (_) {
+    state.chatHidden = false;
+    nextSuggestion.clear();
+    toast("Could not close chat.");
+  } finally {
+    state.chatClosing = false;
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /*  Rendering                                                          */
 /* ------------------------------------------------------------------ */
-function addMessage(role, text) {
+function addMessage(role, text, responseId = null) {
   if (!text) return;
   const row = document.createElement("div");
   row.className = "msg " + role;
   const label = role === "user" ? "You" : role === "assistant" ? "Helpie" : "Notice";
   row.innerHTML = `<div class="role">${label}</div><div class="body">${escapeHtml(text)}</div>`;
+  if (role === "assistant") {
+    const paper = document.createElement("button");
+    paper.type = "button";
+    paper.className = "message-paper";
+    paper.textContent = "Show on paper";
+    paper.onclick = async () => {
+      try {
+        await api("/api/note-cards/open", {method:"POST", body:JSON.stringify({response_id:responseId, title:"Helpie answer", body:String(text).slice(0,8000)})});
+      } catch (_) { toast("Could not open the paper card."); }
+    };
+    row.appendChild(paper);
+  }
   $("messages").appendChild(row);
   $("messages").scrollTop = $("messages").scrollHeight;
+  return row;
 }
 
 function setStatus(value, detail) {
@@ -149,6 +209,7 @@ function setStatus(value, detail) {
 }
 
 function setView(view) {
+  if (state.view === "settings" && view !== "settings") learningPreview?.cancel();
   state.view = view;
   document.querySelectorAll(".nav-item").forEach((item) => {
     item.classList.toggle("active", item.dataset.view === view);
@@ -158,7 +219,7 @@ function setView(view) {
   });
   if (view !== "tiny") stopTinyDashboard();
   const titles = {
-    chat: ["Chat", "Ctrl + H opens Helpie. Hold Space to talk, release to send."],
+    chat: ["Chat", "Press Ctrl + H to open Helpie. Hold Ctrl + Alt + Space to talk. Release any key in the shortcut to send."],
     notes: ["Notes", "Everything you asked Helpie to remember"],
     reminders: ["Reminders", "Timers that survive a restart"],
     routines: ["Routines", "Saved sequences of commands"],
@@ -197,21 +258,243 @@ function formatReviewPath(value) {
     char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
+const desktopStepNames = {open_app: "Open app", verify_window: "Verify window", draft_text: "Draft text"};
+function withWindowChecks(steps) {
+  const result = [];
+  for (const step of steps) {
+    const previous = result.at(-1);
+    if (step.name === "draft_text" && previous?.name !== "verify_window") {
+      result.push({name:"verify_window", args:{name:step.args.window}});
+    }
+    result.push(step);
+  }
+  return result;
+}
+const desktopPost = (path, body) => api(path, {method: "POST", body: JSON.stringify(body)});
+let desktopProgress = null;
+
+function desktopTaskLabel(task) {
+  return `${desktopStepNames[task.name] || "Desktop task"} · ${task.app || ""} · ${HelpieTaskStatus.taskStatus(task.index, task.total, task.state)}`;
+}
+
+function initDesktopPlanUI() {
+  const bar = $("desktop-task-bar"), label = $("desktop-task-label"), stop = $("desktop-task-stop");
+  const fields = $("desktop-plan-fields"), rows = $("desktop-plan-steps");
+  const modelFields = $("desktop-model-fields");
+  const review = $("desktop-plan-review"), message = $("desktop-plan-message");
+  const confirm = $("desktop-plan-confirm"), cancel = $("desktop-plan-cancel");
+  let draft = null;
+  desktopProgress = HelpieTaskStatus.createDesktopProgress({
+    request: desktopPost, schedule: fn => setTimeout(fn, 400), cancel: clearTimeout,
+    clear: clearOverlayAnnotations,
+    render: task => {
+      const visible = !!task && task.state !== "idle";
+      bar.hidden = !visible;
+      if (!visible) return;
+      label.textContent = `${desktopTaskLabel(task)}. ${task.message || ""}`;
+      stop.hidden = !["running", "stopping"].includes(task.state);
+      stop.disabled = task.state === "stopping";
+    },
+  });
+  const stopTask = () => desktopProgress.stop(desktopProgress.get()?.task_id);
+  stop.addEventListener("click", stopTask);
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && ["running", "stopping"].includes(desktopProgress.get()?.state)) {
+      stopTask();
+    }
+  });
+  function addStep() {
+    if (rows.children.length >= 8) return;
+    const row = document.createElement("div");
+    row.className = "desktop-plan-row";
+    const kind = document.createElement("select");
+    kind.setAttribute("aria-label", "Step type");
+    for (const [name, title] of Object.entries(desktopStepNames)) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = title;
+      kind.appendChild(option);
+    }
+    const args = document.createElement("div");
+    function renderArgs() {
+      args.replaceChildren();
+      const names = kind.value === "open_app" ? [["app", "App name, e.g. Notepad"]]
+        : kind.value === "verify_window" ? [["name", "Exact window title"]]
+        : [["window", "Exact window title"], ["field", "Field, e.g. Text editor"], ["text", "Draft text"]];
+      for (const [key, title] of names) {
+        const input = document.createElement("input");
+        input.dataset.key = key;
+        input.placeholder = title;
+        input.setAttribute("aria-label", title);
+        input.required = true;
+        input.maxLength = key === "text" ? 500 : 120;
+        args.appendChild(input);
+      }
+    }
+    kind.addEventListener("change", renderArgs);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "ghost";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => {
+      row.remove();
+      if (!rows.children.length) addStep();
+      $("desktop-plan-add").disabled = rows.children.length >= 8;
+    });
+    row.append(kind, args, remove);
+    rows.appendChild(row);
+    renderArgs();
+    $("desktop-plan-add").disabled = rows.children.length >= 8;
+  }
+  $("desktop-plan-add").addEventListener("click", addStep);
+  addStep();
+  function setReview(result, model = false) {
+    draft = result;
+    $("desktop-plan-preview").textContent = (model ? "AI proposal\n" : "") + draft.preview;
+    review.hidden = false;
+    message.textContent = "Review every step before approving. This preview expires in 60 seconds.";
+  }
+  function lockPlanForms(locked) {
+    fields.disabled = modelFields.disabled = locked;
+  }
+  $("desktop-model-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    if (fields.disabled || draft) return;
+    lockPlanForms(true);
+    message.textContent = "Requesting an AI proposal…";
+    try {
+      const result = await desktopPost("/api/desktop-plans/propose", {
+        request: $("desktop-model-request").value
+      });
+      setReview(result, true);
+    } catch (_) {
+      lockPlanForms(false);
+      message.textContent = "No supported proposal was returned. Check the app names and provider settings.";
+    }
+  });
+  $("desktop-plan-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    if (fields.disabled || draft) return;
+    const steps = withWindowChecks(Array.from(rows.children, row => ({
+      name: row.firstElementChild.value,
+      args: Object.fromEntries(Array.from(row.children[1].children, input => [input.dataset.key, input.value])),
+    })));
+    if (steps.length > 8) {
+      message.textContent = "Keep the plan within 8 steps, including window checks before drafts.";
+      return;
+    }
+    lockPlanForms(true);
+    message.textContent = "Preparing preview…";
+    try {
+      setReview(await desktopPost("/api/desktop-plans/prepare", {steps}));
+    } catch (_) {
+      lockPlanForms(false);
+      message.textContent = "This plan could not be reviewed. Check the step types and targets.";
+    }
+  });
+  function resetReview() {
+    draft = null;
+    review.hidden = true;
+    lockPlanForms(false);
+    confirm.disabled = false;
+    cancel.disabled = false;
+    $("desktop-plan-preview").textContent = "";
+  }
+  cancel.addEventListener("click", async () => {
+    if (!draft || cancel.disabled) return;
+    const token = draft.token;
+    resetReview();
+    message.textContent = "Preview cancelled.";
+    try { await desktopPost("/api/desktop-plans/cancel", {token}); } catch (_) {}
+  });
+  confirm.addEventListener("click", async () => {
+    if (!draft || confirm.disabled) return;
+    const token = draft.token;
+    confirm.disabled = cancel.disabled = true;
+    try {
+      const task = await desktopPost("/api/desktop-plans/confirm", {token});
+      desktopProgress.update(task);
+      message.textContent = "Desktop task approved.";
+    } catch (_) {
+      message.textContent = "Task could not be started. Create a new preview before trying again.";
+    } finally { resetReview(); }
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && draft && !confirm.disabled) cancel.click();
+  });
+  desktopPost("/api/desktop/status", {}).then(task => {
+    if (!desktopProgress.get()) desktopProgress.update(task);
+  }).catch(() => {});
+}
+
 async function inspectWindowControls(token) {
   const status = $("window-inspect-status"), list = $("window-inspect-results");
   list.replaceChildren();
-  status.textContent = "Inspecting button names locally…";
+  status.textContent = "Reviewing available controls locally…";
   try {
-    const data = await api("/api/windows/inspect", { method: "POST", body: JSON.stringify({ token }) });
+    const data = await api("/api/desktop-actions/review", { method: "POST", body: JSON.stringify({ token }) });
     for (const control of data.controls || []) {
       const item = document.createElement("li");
-      item.textContent = `${formatReviewPath(control.name)} (${control.type})`;
+      const label = document.createElement("span");
+      label.textContent = `${formatReviewPath(control.name)} (${control.type === "click" ? "button" : "empty field only"}) `;
+      item.appendChild(label);
+      let input = null;
+      if (control.type === "insert") {
+        input = document.createElement("input");
+        input.type = "text";
+        input.maxLength = 500;
+        input.setAttribute("aria-label", "Text to insert");
+        item.appendChild(input);
+      }
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "ghost";
+      button.textContent = "Review action";
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          const draft = await api("/api/desktop-actions/prepare", {
+            method: "POST", body: JSON.stringify({ token: control.token, text: input ? input.value : null }),
+          });
+          const preview = draft.preview.split("\n").map(formatReviewPath).join("\n");
+          if (!window.confirm(`${preview}\n\nArm this action? Use Alt+Tab to switch to the reviewed window within 10 seconds. Other input cancels.`)) {
+            await api("/api/desktop-actions/cancel", { method: "POST", body: "{}" });
+            return;
+          }
+          const result = await api("/api/desktop-actions/confirm", {
+            method: "POST", body: JSON.stringify({ token: draft.token }),
+          });
+          displayDesktopActionStatus(result);
+        } catch (_) {
+          status.textContent = "Could not arm this action. Review the window again.";
+        } finally {
+          button.disabled = false;
+        }
+      });
+      item.appendChild(button);
       item.dir = "ltr";
       list.appendChild(item);
     }
-    status.textContent = `${(data.controls || []).length} button(s) found (up to 40; some controls may be omitted). This is read-only; nothing was clicked.`;
+    status.textContent = `${(data.controls || []).length} controls found. Review one action before arming it. Some controls may be omitted.`;
   } catch (_) {
     status.textContent = "Could not inspect this window. List windows again and retry.";
+  }
+}
+
+let desktopActionPoll = null;
+function displayDesktopActionStatus(result) {
+  const status = $("desktop-action-status"), stop = $("desktop-action-stop");
+  status.textContent = result.message;
+  stop.hidden = result.state !== "armed";
+  if (desktopActionPoll) clearTimeout(desktopActionPoll);
+  if (result.state === "armed") {
+    desktopActionPoll = setTimeout(async () => {
+      try {
+        displayDesktopActionStatus(await api("/api/desktop-actions/status", { method: "POST", body: "{}" }));
+      } catch (_) {
+        status.textContent = "Could not read action status. Press Stop or Escape.";
+      }
+    }, 500);
   }
 }
 
@@ -331,7 +614,9 @@ function refreshNav() {
   const query = $("settings-search").value.trim().toLowerCase();
   document.querySelectorAll(".settings-nav-item[data-page]").forEach((item) => {
     const inScope = !allowed || allowed.includes(item.dataset.page);
-    const matches = !query || item.textContent.toLowerCase().includes(query);
+    const searchable = item.textContent + (item.dataset.page === "plugins" ? " Plugins GitHub Notion" : "");
+    const groupName = item.closest(".settings-group")?.querySelector(".group-head")?.textContent || "";
+    const matches = !query || (searchable + " " + groupName).toLowerCase().includes(query);
     item.style.display = inScope && matches ? "" : "none";
   });
   document.querySelectorAll(".settings-group").forEach((group) => {
@@ -353,8 +638,17 @@ async function loadNotes() {
     const data = await api("/api/notes");
     const list = data.notes || [];
     $("note-list").innerHTML = list.length
-      ? list.map((note) => `<div class="note"><time>${escapeHtml(note.time || "")}</time><span>${escapeHtml(note.text)}</span></div>`).join("")
+      ? list.map((note, index) => `<div class="note"><time>${escapeHtml(note.time || "")}</time><span>${escapeHtml(note.text)}</span><button class="message-paper" type="button" data-note-paper="${index}">Show on paper</button></div>`).join("")
       : `<div class="empty">No notes yet. Say "take a note: ..." and it will show up here.</div>`;
+    $("note-list").querySelectorAll("[data-note-paper]").forEach(button => {
+      button.onclick = async () => {
+        const note = list[Number(button.dataset.notePaper)];
+        if (!note) return;
+        try {
+          await api("/api/note-cards/open", {method:"POST", body:JSON.stringify({title:"Note", body:String(note.text || "").slice(0,8000)})});
+        } catch (_) { toast("Could not open the paper card."); }
+      };
+    });
   } catch (error) {
     toast("Could not load notes.");
   }
@@ -379,12 +673,20 @@ function drawVisualNoteCanvas(showHandles = true) {
   const ratio = Math.max(1, window.devicePixelRatio || 1);
   context.setTransform(ratio, 0, 0, ratio, 0, 0);
   context.clearRect(0, 0, rect.width, rect.height);
+  for (const frame of HelpieNote2d.frames(state.visualNoteItems, rect.width, rect.height)) {
+    HelpieNote2d.drawFrame(context, frame);
+  }
+  for (const frame of HelpieNote3d.frames(state.visualNoteItems, rect.width, rect.height)) {
+    HelpieNote3d.drawFrame(context, frame);
+  }
   drawVisualNoteItems(context, rect.width, rect.height);
   for (const stroke of state.visualNoteStrokes) {
     const points = stroke.points || [];
     if (!points.length || !VISUAL_NOTE_COLORS.has(stroke.color)) continue;
-    context.strokeStyle = stroke.color;
-    context.fillStyle = stroke.color;
+    const ink = { "#f8fafc": "#24334a", "#55d6ff": "#12628c",
+      "#f472b6": "#ab326e", "#f59e0b": "#a35303" }[stroke.color];
+    context.strokeStyle = ink;
+    context.fillStyle = ink;
     context.lineWidth = Math.max(1, Math.min(20, Number(stroke.size) || 4));
     context.lineCap = "round";
     context.lineJoin = "round";
@@ -607,6 +909,7 @@ function renderVisualNotes() {
     `<div class="visual-note-item-copy"><strong>${escapeHtml(note.title || "Untitled")}</strong>` +
     `<span>${escapeHtml(note.updated_at || "")} · ${Number(note.stroke_count) || 0} strokes · ${Number(note.visual_count) || 0} visual items</span></div>` +
     `<button class="ghost" type="button" data-visual-note-open="${escapeHtml(note.id)}">Open</button>` +
+    `<button class="ghost" type="button" data-visual-note-paper="${escapeHtml(note.id)}">Paper</button>` +
     `<button class="ghost" type="button" data-visual-note-delete="${escapeHtml(note.id)}" aria-label="Delete ${escapeHtml(note.title || "visual note")}">Delete</button>` +
     `</div>`
   )).join("");
@@ -631,6 +934,7 @@ function newVisualNote() {
   state.visualNotePointCount = 0;
   state.visualNoteDirty = false;
   $("visual-note-title").value = "";
+  $("visual-note-body").value = "";
   $("visual-note-status").textContent = "New note. Draw a sketch, then save it.";
   drawVisualNoteCanvas();
   $("visual-note-title").focus();
@@ -649,6 +953,7 @@ async function openVisualNote(noteId) {
       (total, stroke) => total + (Array.isArray(stroke.points) ? stroke.points.length : 0), 0);
     state.visualNoteDirty = false;
     $("visual-note-title").value = note.title || "";
+    $("visual-note-body").value = note.body || "";
     $("visual-note-status").textContent = "Editing saved visual note.";
     drawVisualNoteCanvas();
   } catch (error) {
@@ -669,6 +974,7 @@ async function saveVisualNote() {
       body: JSON.stringify({
         id: state.activeVisualNoteId,
         title,
+        body: $("visual-note-body").value,
         strokes: state.visualNoteStrokes,
         visual_items: state.visualNoteItems,
       }),
@@ -799,6 +1105,7 @@ async function exportVisualNote() {
     format: "helpie-visual-note",
     version: 1,
     title,
+    body: $("visual-note-body").value,
     strokes: state.visualNoteStrokes,
     visual_items: state.visualNoteItems,
   };
@@ -817,7 +1124,8 @@ async function exportVisualNote() {
 async function exportVisualNotePng() {
   const canvas = $("visual-note-canvas");
   drawVisualNoteCanvas(false);
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  const exportCanvas = HelpiePaper.exportCanvas(canvas, $("visual-note-title").value, $("visual-note-body").value);
+  const blob = await new Promise((resolve) => exportCanvas.toBlob(resolve, "image/png"));
   drawVisualNoteCanvas();
   if (!blob) {
     $("visual-note-status").textContent = "Could not create the PNG image.";
@@ -843,10 +1151,11 @@ async function exportVisualNotePdf() {
   const canvas = $("visual-note-canvas");
   try {
     drawVisualNoteCanvas(false);
-    const image = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.92));
+    const exportCanvas = HelpiePaper.exportCanvas(canvas, $("visual-note-title").value, $("visual-note-body").value);
+    const image = await new Promise(resolve => exportCanvas.toBlob(resolve, "image/jpeg", 0.92));
     drawVisualNoteCanvas();
     if (!image || image.type !== "image/jpeg") throw new Error("JPEG unavailable");
-    const pdf = HelpieNotePdf.build(new Uint8Array(await image.arrayBuffer()), canvas.width, canvas.height);
+    const pdf = HelpieNotePdf.build(new Uint8Array(await image.arrayBuffer()), exportCanvas.width, exportCanvas.height);
     await api("/api/visual-notes/exported", { method: "POST", body: "{}" });
     const url = URL.createObjectURL(pdf);
     const anchor = document.createElement("a");
@@ -865,8 +1174,9 @@ async function exportVisualNotePdf() {
 async function exportVisualNoteSvg() {
   try {
     const rect = $("visual-note-canvas").getBoundingClientRect();
-    const svg = HelpieNoteSvg.build(state.visualNoteItems, state.visualNoteStrokes,
-      Math.round(rect.width), Math.round(rect.height));
+    const width = Math.round(rect.width), height = Math.round(rect.height);
+    const source = HelpieNoteSvg.build(state.visualNoteItems, state.visualNoteStrokes, width, height);
+    const svg = HelpiePaper.exportSvg(source, $("visual-note-title").value, $("visual-note-body").value, width, height);
     await api("/api/visual-notes/exported", { method: "POST", body: "{}" });
     const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
     const anchor = document.createElement("a");
@@ -1057,12 +1367,32 @@ async function send() {
   const input = $("input");
   const text = input.value.trim();
   if (!text || state.busy) return;
-  input.value = "";
-  input.style.height = "auto";
   state.busy = true;
   try {
-    await api("/api/ask", { method: "POST", body: JSON.stringify({ text }) });
+    const source = document.body.classList.contains("desk-panel") ? "companion" : "chat";
+    if (document.body.classList.contains("type-panel")) {
+      const closeGeneration = state.chatCloseGeneration;
+      try {
+        const result = await api("/api/window", {method: "POST", body: JSON.stringify({target: "expand-chat"})});
+        if (!result.ok) throw new Error("Window unavailable");
+      } catch (_) {
+        toast("Could not expand chat. Your draft is still here.");
+        return;
+      }
+      if (state.chatClosing || state.chatCloseGeneration !== closeGeneration) return;
+      if (input.value.trim() !== text) {
+        toast("Your draft changed. Send it when you are ready.");
+        return;
+      }
+    }
+    if (input.value.trim() === text) {
+      input.value = "";
+      input.style.height = "auto";
+    }
+    nextSuggestion.clear();
+    await api("/api/ask", { method: "POST", body: JSON.stringify({ text, source }) });
   } catch (error) {
+    if (!input.value) input.value = text;
     toast("Could not reach Helpie's brain.");
     setStatus("idle");
   } finally {
@@ -1080,7 +1410,9 @@ async function startListening(reason = "chat") {
 
 
 function showChat(chat) {
+  nextSuggestion.clear();
   state.currentChat = chat.id;
+  loadChatRecall();
   $("messages").innerHTML = "";
   (chat.messages || []).forEach((msg) => addMessage(msg.role, msg.text));
   setStatus("idle");
@@ -1090,7 +1422,10 @@ function showChat(chat) {
 }
 
 async function newChat() {
+  nextSuggestion.clear();
   state.currentChat = null;
+  $("messages").innerHTML = "";
+  loadChatRecall();
   setView("chat");
   $("input").focus();
   try {
@@ -1104,6 +1439,35 @@ async function newChat() {
 /* ------------------------------------------------------------------ */
 /*  History                                                            */
 /* ------------------------------------------------------------------ */
+let chatRecall = null;
+let chatRecallRequest = 0;
+async function loadChatRecall() {
+  const request = ++chatRecallRequest;
+  const thread = state.currentChat;
+  const panel = $("chat-recalled-lesson");
+  chatRecall = null;
+  panel.hidden = true;
+  if (!thread) return;
+  try {
+    const result = await api("/api/recall?thread=" + encodeURIComponent(thread));
+    if (request !== chatRecallRequest || thread !== state.currentChat || !result.note) return;
+    chatRecall = {thread, note_id:result.note.id};
+    $("chat-recalled-title").textContent = "Saved lesson: " + result.note.title;
+    panel.hidden = false;
+  } catch (_) {}
+}
+
+async function chatRecallAction(action) {
+  if (!chatRecall || chatRecall.thread !== state.currentChat) return;
+  try {
+    await api("/api/recall/" + action, {method:"POST", body:JSON.stringify(chatRecall)});
+    if (action === "forget") await loadChatRecall();
+  } catch (_) {
+    toast("That saved lesson is unavailable.");
+    loadChatRecall();
+  }
+}
+
 function renderRecent(chats) {
   if (chats) state.chats = chats;
   const node = $("recent");
@@ -1113,7 +1477,7 @@ function renderRecent(chats) {
     return;
   }
   node.innerHTML = state.chats.map((chat) => {
-    const preview = (chat.messages?.[0]?.text || "").slice(0, 40);
+    const preview = (chat.title || chat.messages?.[0]?.text || "").slice(0, 40);
     const active = state.currentChat === chat.id ? "active" : "";
     return `<button class="recent-item ${active}" data-id="${chat.id}">` +
       `<span class="recent-title">${escapeHtml(preview || "New chat")}</span>` +
@@ -1121,8 +1485,9 @@ function renderRecent(chats) {
   }).join("");
   node.querySelectorAll(".recent-item").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      nextSuggestion.clear();
       const chat = await api("/api/history/select", { method: "POST", body: JSON.stringify({ id: btn.dataset.id }) });
-      if (chat) showChat(chat);
+      if (chat.chat) showChat(chat.chat);
     });
     btn.querySelector(".recent-del").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -1145,8 +1510,17 @@ function fillSelect(select, items, value, labelKey, valueKey) {
   if (value !== null && value !== undefined) select.value = String(value);
 }
 
+function applyTheme(theme) {
+  const selected = ["dark", "light", "high-contrast"].includes(theme) ? theme : "dark";
+  for (const element of [document.body, document.documentElement]) {
+    element.classList.remove("theme-dark", "theme-light", "theme-high-contrast");
+    element.classList.add("theme-" + selected);
+  }
+}
+
 function applySettings() {
   const s = state.settings || {};
+  learningPreview?.load(s.teaching_v1);
 
   fillSelect($("set-mic"), [{ index: "", name: "System default" }, ...state.mics],
     s.mic_index === null || s.mic_index === undefined ? "" : s.mic_index, "name", "index");
@@ -1156,9 +1530,7 @@ function applySettings() {
   $("set-name").value = s.user_name || "";
   $("set-city").value = s.city || "";
   $("set-theme").value = s.theme || "dark";
-  var themeClass = "theme-" + (s.theme || "dark");
-  document.body.className = themeClass;
-  document.documentElement.className = themeClass;
+  applyTheme(s.theme || "dark");
   $("set-rate").value = s.rate || "+0%";
   $("set-cloud-transcription").checked = !!s.cloud_speech_consent;
   $("set-groq-transcription").checked = !!s.groq_speech_consent;
@@ -1174,6 +1546,8 @@ function applySettings() {
   $("set-screen-context").checked = !!s.screen_context_consent;
   $("set-companion-live-view").checked = !!s.companion_live_view_consent;
   $("set-companion-live-view").disabled = !s.screen_context_consent;
+  $("set-lesson-memory").checked = s.lesson_memory_consent === true;
+  $("set-suggest-next").checked = s.suggest_next === true;
   const screenTarget = s.screen_capture_target || "picker";
   $("set-screen-target").value = screenTarget;
   $("screen-region-block").hidden = screenTarget !== "region";
@@ -1313,10 +1687,12 @@ async function saveSettings() {
   const mic = $("set-mic").value;
   const screenTarget = $("set-screen-target").value;
   const patch = {
+    teaching_v1: learningPreview.value(),
     // General
     user_name: $("set-name").value.trim(),
     city: $("set-city").value.trim(),
     theme: $("set-theme").value,
+    suggest_next: $("set-suggest-next").checked,
     auto_listen: $("set-autolisten").checked,
     continuous: $("set-continuous").checked,
     check_updates: $("set-updates").checked,
@@ -1331,6 +1707,7 @@ async function saveSettings() {
     groq_speech_consent: $("set-groq-transcription").checked,
     groq_speech_key: $("set-groq-speech-key").value.trim() || undefined,
     cloud_tts_consent: $("set-cloud-tts").checked,
+    lesson_memory_consent: $("set-lesson-memory").checked,
     screen_context_consent: $("set-screen-context").checked,
     companion_live_view_consent: $("set-screen-context").checked
       && $("set-companion-live-view").checked,
@@ -1352,6 +1729,7 @@ async function saveSettings() {
   try {
     const data = await api("/api/settings", { method: "POST", body: JSON.stringify(patch) });
     state.settings = data.settings;
+    if (state.settings.suggest_next !== true) nextSuggestion.clear();
     state.screenRegionSelection = null;
     $("set-key").value = "";
     $("set-porcupine-key").value = "";
@@ -1634,8 +2012,13 @@ async function installUpdate() {
 /* ------------------------------------------------------------------ */
 function handleEvent(event) {
   switch (event.type) {
-    case "message":
-      addMessage(event.role, event.text);
+    case "message": {
+      const row = addMessage(event.role, event.text, event.response_id);
+      nextSuggestion.message(event, row);
+      break;
+    }
+    case "suggestion":
+      nextSuggestion.show(event);
       break;
     case "state":
       setStatus(event.value, event.detail);
@@ -1656,7 +2039,12 @@ function handleEvent(event) {
       break;
     case "settings":
       state.settings = event.value;
+      if (state.settings.suggest_next !== true) nextSuggestion.clear();
       applySettings();
+      loadChatRecall();
+      break;
+    case "recall":
+      loadChatRecall();
       break;
     case "history":
       renderRecent(event.chats || []);
@@ -2082,8 +2470,9 @@ async function paletteBuild() {
       label: preview.slice(0, 48),
       hint: "open",
       run: async () => {
+        nextSuggestion.clear();
         const selected = await api("/api/history/select", { method: "POST", body: JSON.stringify({ id: chat.id }) });
-        if (selected) showChat(selected);
+        if (selected.chat) showChat(selected.chat);
       },
     });
   }
@@ -2148,6 +2537,10 @@ async function paletteRun(item) {
 /*  Wiring                                                             */
 /* ------------------------------------------------------------------ */
 function bind() {
+  learningPreview = HelpieReduceMotion.mount(document);
+  initDesktopPlanUI();
+  $("chat-lesson-reopen").addEventListener("click", () => chatRecallAction("reopen"));
+  $("chat-lesson-forget").addEventListener("click", () => chatRecallAction("forget"));
   $("recycle-history-refresh").addEventListener("click", loadRecycleHistory);
   const tinyClose = $("tiny-close");
   if (tinyClose) {
@@ -2207,11 +2600,11 @@ function bind() {
   });
   $("settings-search").addEventListener("input", refreshNav);
   $("set-theme").addEventListener("change", async () => {
-    document.body.className = "";
-    document.body.classList.add("theme-" + $("set-theme").value);
+    applyTheme($("set-theme").value);
     state.theme = $("set-theme").value;
     try {
-      await api("/api/settings", { method: "POST", body: JSON.stringify({ theme: $("set-theme").value }) });
+      const data = await api("/api/settings", { method: "POST", body: JSON.stringify({ theme: $("set-theme").value }) });
+      state.settings = data.settings;
     } catch (error) {
       toast("Could not save theme.");
     }
@@ -2348,6 +2741,13 @@ function bind() {
   $("visual-note-export-png").addEventListener("click", exportVisualNotePng);
   $("visual-note-export-pdf").addEventListener("click", exportVisualNotePdf);
   $("visual-note-export-svg").addEventListener("click", exportVisualNoteSvg);
+  $("desktop-action-stop").addEventListener("click", async () => {
+    try {
+      displayDesktopActionStatus(await api("/api/desktop-actions/cancel", { method: "POST", body: "{}" }));
+    } catch (_) {
+      $("desktop-action-status").textContent = "Could not request stop. Press Escape.";
+    }
+  });
   $("window-review-start").addEventListener("click", async () => {
     const button = $("window-review-start"), status = $("window-review-status"), list = $("window-review-results");
     button.disabled = true;
@@ -2362,15 +2762,15 @@ function bind() {
         const inspect = document.createElement("button");
         inspect.type = "button";
         inspect.className = "ghost";
-        inspect.textContent = "Inspect buttons";
-        inspect.setAttribute("aria-label", `Inspect buttons in ${formatReviewPath(windowInfo.title)}`);
+        inspect.textContent = "Review controls";
+        inspect.setAttribute("aria-label", `Review controls in ${formatReviewPath(windowInfo.title)}`);
         inspect.addEventListener("click", () => inspectWindowControls(windowInfo.token));
         item.append(label, inspect);
         item.dir = "ltr";
         list.appendChild(item);
       }
       $("window-inspect-results").replaceChildren();
-      $("window-inspect-status").textContent = "Select a listed window to inspect its buttons.";
+      $("window-inspect-status").textContent = "Select a listed window to review its controls.";
       status.textContent = `${(data.windows || []).length} window(s) listed locally.${data.limited ? " More windows were omitted." : ""}`;
     } catch (_) {
       status.textContent = "Could not list open windows.";
@@ -2558,6 +2958,7 @@ function bind() {
     drawVisualNoteCanvas();
   });
   $("visual-note-title").addEventListener("input", () => { state.visualNoteDirty = true; });
+  $("visual-note-body").addEventListener("input", () => { state.visualNoteDirty = true; });
   $("visual-note-undo").addEventListener("click", undoVisualNote);
   $("visual-note-clear").addEventListener("click", () => {
     if (state.visualNoteStrokes.length) pushVisualNoteUndo();
@@ -2599,8 +3000,13 @@ function bind() {
   });
   $("visual-note-list").addEventListener("click", async (event) => {
     const open = event.target.closest("[data-visual-note-open]");
+    const paper = event.target.closest("[data-visual-note-paper]");
     const remove = event.target.closest("[data-visual-note-delete]");
-    if (open) {
+    if (paper) {
+      try {
+        await api("/api/note-cards/open", {method:"POST", body:JSON.stringify({note_id:paper.dataset.visualNotePaper})});
+      } catch (_) { toast("Could not open the paper card."); }
+    } else if (open) {
       await openVisualNote(open.dataset.visualNoteOpen);
     } else if (remove) {
       const deletingActive = state.activeVisualNoteId === remove.dataset.visualNoteDelete;
@@ -2780,6 +3186,7 @@ function bind() {
 const VISUAL_ANNOTATION_SCHEMA_VERSION = 1;
 let overlayAnnotationRevision = -1;
 let overlayAnnotationTimer = null;
+let overlayAnnotationTurn = -1;
 
 function clearOverlayAnnotations() {
   if (overlayAnnotationTimer) clearTimeout(overlayAnnotationTimer);
@@ -2787,25 +3194,66 @@ function clearOverlayAnnotations() {
   document.querySelector(".overlay-annotations")?.remove();
   const announcement = document.querySelector(".overlay-description");
   if (announcement) announcement.textContent = "";
+  const caption = document.querySelector(".overlay-caption");
+  if (caption) {
+    caption.textContent = "";
+    caption.hidden = true;
+  }
+}
+
+function showOverlayCaption(text, limit = 280) {
+  const caption = document.querySelector(".overlay-caption");
+  if (!caption) return;
+  caption.textContent = typeof text === "string" ? text.slice(0, limit) : "";
+  caption.hidden = !caption.textContent;
 }
 
 function updateOverlayAnnotations(payload, monitor) {
   const revision = Number(payload?.revision ?? 0);
+  const turn = Number.isInteger(payload?.turn_id) ? payload.turn_id : null;
+  // Poll responses can arrive after a newer turn or cancellation.
+  if (revision < overlayAnnotationRevision || (turn !== null && turn < overlayAnnotationTurn)) return;
+  if (turn !== null) overlayAnnotationTurn = turn;
   if (payload?.schema_version !== VISUAL_ANNOTATION_SCHEMA_VERSION) {
     overlayAnnotationRevision = revision;
     clearOverlayAnnotations();
     return;
   }
-  if (revision === overlayAnnotationRevision) return;
+  if (revision === overlayAnnotationRevision) {
+    const bounds = payload?.frame?.bounds;
+    if (bounds && (!monitor?.primary || bounds[0] !== monitor.left || bounds[1] !== monitor.top
+      || bounds[2] - bounds[0] !== monitor.width || bounds[3] - bounds[1] !== monitor.height)) {
+      clearOverlayAnnotations();
+    }
+    return;
+  }
   const replacing = Boolean(document.querySelector(".overlay-annotations"));
   overlayAnnotationRevision = revision;
   clearOverlayAnnotations();
-  if (!monitor?.primary || monitor.width <= 0 || monitor.height <= 0) return;
+  if (payload?.selection_prompt) {
+    if (monitor?.primary) showOverlayCaption(payload.selection_prompt, 1000);
+    return;
+  }
+  if (payload?.invalidated) {
+    showOverlayCaption("The screen changed. Select the area again.");
+    return;
+  }
+  const bounds = payload?.frame?.bounds;
+  if (!monitor?.primary || monitor.width <= 0 || monitor.height <= 0
+      || !Array.isArray(bounds) || bounds.length !== 4
+      || bounds[0] !== monitor.left || bounds[1] !== monitor.top
+      || bounds[2] - bounds[0] !== monitor.width
+      || bounds[3] - bounds[1] !== monitor.height
+      || !(payload.frame.width > 0) || !(payload.frame.height > 0)) return;
   const items = Array.isArray(payload?.items) ? payload.items.slice(0, 3) : [];
+  const visible = Array.isArray(payload?.visible_indices)
+    ? new Set(payload.visible_indices.filter(index => Number.isInteger(index) && index >= 0 && index < items.length))
+    : new Set(items.map((_, index) => index));
   const root = document.querySelector(".overlay-root");
   if (!root || !items.length) return;
+  if (payload.segment) showOverlayCaption(payload.segment);
   const announcement = root.querySelector(".overlay-description");
-  if (announcement) {
+  if (announcement && !payload.segment) {
     announcement.textContent = `Visual answer: ${items.map((item, index) =>
       `${index + 1}. ${item.kind || "item"}${item.label || item.text || item.expression
         ? `: ${item.label || item.text || item.expression}` : ""}`).join("; ")}`;
@@ -2845,7 +3293,7 @@ function updateOverlayAnnotations(payload, monitor) {
   };
 
   const mathKinds = new Set(["equation", "graph", "geometry"]);
-  const mathItems = items.filter(item => mathKinds.has(item?.kind));
+  const mathItems = items.filter((item, index) => visible.has(index) && mathKinds.has(item?.kind));
   const width = monitor.width, height = monitor.height;
   const sheetWidth = Math.min(460, width * .47);
   const pad = Math.min(18, sheetWidth * .08);
@@ -2857,15 +3305,36 @@ function updateOverlayAnnotations(payload, monitor) {
   const top = Math.max(pad, (height - naturalHeight * scale) / 2);
   let rowTop = top + 38 * scale;
   if (mathItems.length) {
+    const rules = document.createElementNS(svg.namespaceURI, "pattern");
+    rules.setAttribute("id", "solution-rules");
+    rules.setAttribute("patternUnits", "userSpaceOnUse");
+    rules.setAttribute("width", "8");
+    rules.setAttribute("height", String(24 * scale));
+    rules.setAttribute("y", String(top + 5 * scale));
+    const ruling = document.createElementNS(svg.namespaceURI, "path");
+    ruling.setAttribute("d", "M0 0.5 H8");
+    ruling.setAttribute("stroke", "#c8d8e3");
+    rules.appendChild(ruling);
+    defs.appendChild(rules);
     const paper = document.createElementNS(svg.namespaceURI, "rect");
     for (const [key, value] of Object.entries({x: left, y: top, width: sheetWidth,
-      height: naturalHeight * scale, rx: 12, class: "overlay-math-paper"})) {
+      height: naturalHeight * scale, rx: 4, class: "overlay-math-paper"})) {
       paper.setAttribute(key, String(value));
     }
     svg.appendChild(paper);
+    const lines = paper.cloneNode(false);
+    lines.removeAttribute("class");
+    lines.setAttribute("fill", "url(#solution-rules)");
+    svg.appendChild(lines);
+    const margin = document.createElementNS(svg.namespaceURI, "path");
+    margin.setAttribute("d", `M${left + pad / 2} ${top} v${naturalHeight * scale}`);
+    margin.setAttribute("stroke", "#e5a9a5");
+    svg.appendChild(margin);
     addLabel("Solution", left + pad, top + 24 * scale);
+    svg.lastElementChild.setAttribute("class", "overlay-paper-heading");
   }
   for (const [itemIndex, original] of items.entries()) {
+    if (!visible.has(itemIndex)) continue;
     let item = original;
     if (!item || typeof item !== "object") continue;
     if (mathKinds.has(item.kind)) {
@@ -3080,11 +3549,16 @@ function updateOverlayAnnotations(payload, monitor) {
       addLabel(item.label, x, y - 10);
     } else if ((item.kind === "arrow" || item.kind === "underline") && valid(item.x1) && valid(item.y1)
       && valid(item.x2) && valid(item.y2) && (item.x1 !== item.x2 || item.y1 !== item.y2)) {
+      const current = bounds[0] === monitor.left && bounds[1] === monitor.top
+        && bounds[2] - bounds[0] === monitor.width && bounds[3] - bounds[1] === monitor.height;
+      const start = globalThis.HelpieMarkPosition([item.x1, item.y1], [monitor.width, monitor.height], current);
+      const end = globalThis.HelpieMarkPosition([item.x2, item.y2], [monitor.width, monitor.height], current);
+      if (!start || !end) continue;
       const line = document.createElementNS(svg.namespaceURI, "line");
-      line.setAttribute("x1", String(item.x1 * monitor.width));
-      line.setAttribute("y1", String(item.y1 * monitor.height));
-      line.setAttribute("x2", String(item.x2 * monitor.width));
-      line.setAttribute("y2", String(item.y2 * monitor.height));
+      line.setAttribute("x1", String(start[0]));
+      line.setAttribute("y1", String(start[1]));
+      line.setAttribute("x2", String(end[0]));
+      line.setAttribute("y2", String(end[1]));
       if (item.kind === "arrow") line.setAttribute("marker-end", `url(#${markerId})`);
       line.setAttribute("class", item.kind === "underline" ? "overlay-annotation-arrow overlay-annotation-underline" : "overlay-annotation-arrow");
       if (item.kind === "underline") line.setAttribute("pathLength", "1");
@@ -3156,8 +3630,11 @@ function startOverlay() {
     <div class="overlay-capture-indicator" id="overlay-capture-indicator" data-capture-state="off" role="status" aria-live="polite">
       Screen access off
     </div>
+    <svg class="overlay-scribble" aria-hidden="true" preserveAspectRatio="none"><polyline /></svg>
+    <div class="overlay-scribble-status" role="status" aria-live="polite" hidden></div>
     <div class="overlay-speech-error" role="status" aria-live="polite" hidden></div>
     <div class="overlay-description" role="status" aria-live="polite"></div>
+    <div class="overlay-caption" role="status" aria-live="polite" hidden></div>
     <div class="voice-banner" aria-hidden="true">
       <span class="voice-banner-logo">H</span>
       <span class="voice-banner-copy"><strong>Helpie</strong><span>Listening to you</span></span>
@@ -3180,6 +3657,29 @@ function startOverlay() {
     pollOverlayState();
   };
   pollOverlayState();
+}
+
+function updateOverlayScribble(root, stroke, monitor) {
+  const svg = root?.querySelector(".overlay-scribble");
+  const line = svg?.querySelector("polyline");
+  const status = root?.querySelector(".overlay-scribble-status");
+  if (!svg || !line || !status) return;
+  const bounds = stroke?.bounds;
+  const sameDisplay = Array.isArray(bounds) && bounds.length === 4
+    && bounds[0] === monitor.left && bounds[1] === monitor.top
+    && bounds[2] === monitor.left + monitor.width && bounds[3] === monitor.top + monitor.height;
+  const points = sameDisplay && Array.isArray(stroke.points) ? stroke.points : [];
+  svg.setAttribute("viewBox", `0 0 ${monitor.width || 1} ${monitor.height || 1}`);
+  line.setAttribute("points", points.filter(p => Array.isArray(p) && p.length === 2
+    && p.every(Number.isFinite)).map(p => `${p[0] - monitor.left},${p[1] - monitor.top}`).join(" "));
+  svg.style.opacity = String(Math.max(0, Math.min(1, Number(stroke?.opacity) || 0)));
+  svg.style.visibility = points.length > 1 ? "visible" : "hidden";
+  const visible = sameDisplay && ["drawing", "selected", "invalid"].includes(stroke?.status);
+  status.hidden = !visible;
+  const label = stroke?.status === "drawing" ? "Tracing selection · hold Ctrl+Alt+Space"
+    : stroke?.status === "selected" ? "Area selected · ask about this area"
+    : "Selection unclear · trace one closed loop";
+  if (status.textContent !== label) status.textContent = label;
 }
 
 function setOverlayState(state, cloudVoiceActive, screenTransfer) {
@@ -3228,9 +3728,12 @@ function setCaptureIndicator(session, enabled, screenTransfer) {
     label = screenTransfer.remote
       ? "Sending one screen frame to your AI provider"
       : "Reading one screen frame on this PC";
+  } else if (session?.state === "ready") {
+    captureState = "active";
+    label = "Screen access ready · on request only";
   } else if (session?.state === "active") {
     captureState = "active";
-    label = `Screen capture on · local only${session.target ? ` · ${session.target}` : ""}`;
+    label = "Reading one screen frame locally";
   } else if (session?.state === "warming") {
     captureState = "warming";
     label = "Starting local screen capture…";
@@ -3240,6 +3743,13 @@ function setCaptureIndicator(session, enabled, screenTransfer) {
   }
   indicator.dataset.captureState = captureState;
   indicator.textContent = label;
+}
+
+function updateSpeechMeter(root, state, level) {
+  if (!root) return;
+  const measured = state === "speaking" && typeof level === "number" && Number.isFinite(level);
+  root.dataset.speechMeter = measured ? "true" : "false";
+  root.style.setProperty("--speech-level", String(measured ? Math.max(0, Math.min(1, level)) : 0));
 }
 
 async function pollOverlayState() {
@@ -3273,11 +3783,7 @@ async function pollOverlayState() {
           speechError.hidden = !monitor.primary || !message;
           if (speechError.textContent !== message) speechError.textContent = message;
         }
-        const measuredSpeech = state === "speaking" && typeof data.speech_level === "number" && Number.isFinite(data.speech_level);
-        if (overlayRoot) {
-          overlayRoot.dataset.speechMeter = measuredSpeech ? "true" : "false";
-          overlayRoot.style.setProperty("--speech-level", String(measuredSpeech ? Math.max(0, Math.min(1, data.speech_level)) : 0));
-        }
+        updateSpeechMeter(overlayRoot, state, data.speech_level);
         const cloudActive = !!data.cloud_voice_active;
         const transfer = data.screen_frame_transfer || { active: false, remote: false };
         const remoteCloudActive = cloudActive || (transfer.active && transfer.remote);
@@ -3294,6 +3800,7 @@ async function pollOverlayState() {
         const point = data.pointer_echo || (fallback ? {
           x: monitor.left + monitor.width / 2, y: monitor.top + monitor.height * .12,
         } : null);
+        updateOverlayScribble(overlayRoot, data.pointer_echo?.scribble, monitor);
         const inMonitor = point && monitor.width > 0 && monitor.height > 0
           && point.x >= monitor.left && point.x < monitor.left + monitor.width
           && point.y >= monitor.top && point.y < monitor.top + monitor.height;
@@ -3354,6 +3861,86 @@ async function stopOverlay() {
 
 async function boot() {
   const view = new URLSearchParams(location.search).get("view");
+  if (view === "note-card") {
+    await HelpiePaper.start(new URLSearchParams(location.search).get("id") || "", api);
+    return;
+  }
+  if (view === "desktop-action") {
+    document.documentElement.classList.add("desktop-action-mode");
+    document.body.classList.add("desktop-action-mode");
+    const label = document.createElement("span");
+    label.className = "desktop-action-label";
+    label.textContent = "Desktop action armed";
+    const stop = document.createElement("button");
+    stop.type = "button";
+    stop.className = "desktop-action-stop";
+    stop.textContent = "Stop";
+    stop.title = "Stop desktop action (Escape)";
+    let mode = "action", indicatorTask = null, indicatorVersion = 0, busy = false;
+    async function stopIndicator() {
+      if (busy || indicatorTask?.state === "stopping") return;
+      busy = true;
+      stop.disabled = true;
+      try {
+        if (mode === "task" && indicatorTask?.task_id) {
+          indicatorTask = await desktopPost("/api/desktop/stop", {task_id: indicatorTask.task_id});
+        } else if (mode === "task" || mode === "pending") {
+          await desktopPost("/api/stop", {});
+        } else {
+          await desktopPost("/api/desktop-actions/cancel", {});
+        }
+      } catch (_) {
+        stop.title = "Could not request stop. Try again or press Escape.";
+      } finally { busy = false; stop.disabled = indicatorTask?.state === "stopping"; }
+    }
+    stop.addEventListener("click", stopIndicator);
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        stopIndicator();
+      }
+    });
+    document.body.append(label, stop);
+    window.helpieDesktopIndicatorReady = () => {
+      const version = ++indicatorVersion;
+      mode = "pending";
+      indicatorTask = null;
+      label.textContent = "Desktop action armed";
+      stop.disabled = false;
+      requestAnimationFrame(() => requestAnimationFrame(async () => {
+        try {
+          const ready = await desktopPost("/api/desktop-actions/indicator-ready", {});
+          if (version !== indicatorVersion) return;
+          mode = ready.mode;
+          if (mode !== "task") return;
+          label.textContent = "Starting desktop task";
+          const deadline = Date.now() + 10000;
+          async function refreshTask() {
+            if (version !== indicatorVersion) return;
+            try {
+              const task = await desktopPost("/api/desktop/status", {});
+              if (version !== indicatorVersion) return;
+              if (task.task_id && task.task_id !== ready.previous_task_id) {
+                indicatorTask = task;
+                const waiting = task.state === "running" && task.focus_seconds > 0;
+                label.textContent = waiting
+                  ? `Focus editor to insert · ${task.focus_seconds}s\n${task.app || ""}`
+                  : `Desktop task · ${HelpieTaskStatus.taskStatus(task.index, task.total, task.state)}\n${desktopStepNames[task.name] || "Step"} · ${task.app || ""}`;
+                label.title = `${desktopTaskLabel(task)}. ${task.message || ""}`;
+                stop.disabled = task.state === "stopping";
+                if (!["running", "stopping"].includes(task.state)) return;
+              }
+            } catch (_) {}
+            if (!indicatorTask && Date.now() > deadline) return;
+            setTimeout(refreshTask, 400);
+          }
+          refreshTask();
+        } catch (_) {}
+      }));
+    };
+    window.helpieDesktopIndicatorReady();
+    return;
+  }
   if (view === "voice-close") {
     document.documentElement.classList.add("voice-close-mode");
     document.body.classList.add("voice-close-mode");
@@ -3369,6 +3956,35 @@ async function boot() {
       catch (_) { button.disabled = false; button.title = "Could not close Helpie. Try again."; }
     });
     document.body.appendChild(button);
+    for (const [target, label] of [["desk-chat", "Chat"], ["desk-notes", "Notebook"]]) {
+      const tab = document.createElement("button");
+      tab.className = "desk-tab";
+      tab.textContent = label;
+      tab.dataset.target = target;
+      tab.onclick = async () => {
+        try {
+          const result = await api("/api/window", { method: "POST", body: JSON.stringify({target}) });
+          if (!result.ok) throw new Error();
+          tab.title = label;
+        } catch { tab.title = "Could not open this window. Click to retry."; }
+      };
+      document.body.appendChild(tab);
+    }
+    const tour = document.createElement("button");
+    tour.className = "desk-tab desktop-tour";
+    tour.textContent = "Tour";
+    tour.title = "Send a view of this desktop to your selected model for a guided tour";
+    tour.onclick = async () => {
+      tour.disabled = true;
+      try {
+        const result = await api("/api/ask", {method: "POST", body: JSON.stringify({
+          source: "companion", text: "Show me around my desktop"
+        })});
+        tour.title = result.reply || "Desktop tour";
+      } catch { tour.title = "Could not start the desktop tour. Try again."; }
+      finally { tour.disabled = false; }
+    };
+    document.body.appendChild(tour);
     const next = document.createElement("button");
     next.className = "guide-next";
     next.textContent = "Next step";
@@ -3394,6 +4010,23 @@ async function boot() {
   if (view === "overlay") {
     startOverlay();
     return;
+  }
+  if (new URLSearchParams(location.search).get("panel") === "1") {
+    document.body.classList.add("desk-panel");
+    document.title = view === "notes" ? "Helpie Notebook" : "Helpie Chat";
+    if (view === "chat") {
+      document.body.classList.add("type-panel");
+      const close = document.createElement("button");
+      close.className = "type-close";
+      close.textContent = "×";
+      close.setAttribute("aria-label", "Close chat");
+      close.onclick = closeChatPanel;
+      document.body.appendChild(close);
+      document.addEventListener("keydown", e => { if (e.key === "Escape") close.click(); });
+      $("input").placeholder = "Ask Helpie… · Ctrl+Alt+Space to select an area";
+      $("input").title = "Hold Ctrl+Alt+Space and trace around one area, then ask about it.";
+      $("input").focus();
+    }
   }
   bind();
   renderCommands();

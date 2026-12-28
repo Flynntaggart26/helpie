@@ -26,12 +26,13 @@ from urllib.parse import urlsplit
 import requests
 
 import audit
+import config
 
 # Override with the HELPIE_REPO environment variable (e.g. "owner/helpie") when
 # running a fork. Defaults to the upstream repository.
 REPO = os.environ.get("HELPIE_REPO", "Flynntaggart26/helpie")
 API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
-APP_DIR = Path(__file__).resolve().parent.parent
+APP_DIR = config.APP_DIR
 VERSION_FILE = APP_DIR / "VERSION"
 SKIP_DIRS = {"data", ".git", "__pycache__", ".venv", "venv", "node_modules"}
 

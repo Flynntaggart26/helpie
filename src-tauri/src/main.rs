@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -32,6 +33,11 @@ static USER_SHOWED: AtomicBool = AtomicBool::new(false);
 /// True only while the Ctrl+H desktop companion is visible. The capture API
 /// refuses to start a live frame session while this flag is false.
 static COMPANION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static COMPANION_LIFECYCLE: Mutex<()> = Mutex::new(());
+static DESK_PANEL_OPERATIONS: Mutex<()> = Mutex::new(());
+static PAPER_OPERATIONS: Mutex<()> = Mutex::new(());
+static PAPER_CONTROL_TOKEN: OnceLock<String> = OnceLock::new();
+static CHAT_EXPANDED: AtomicBool = AtomicBool::new(false);
 
 const MAIN_W: f64 = 1180.0;
 const MAIN_H: f64 = 780.0;
@@ -176,6 +182,7 @@ fn spawn_backend(port: u16, control_port: u16, control_token: &str) -> Option<Ch
         .env("HELPIE_PORT", port.to_string())
         .env("HELPIE_CONTROL_PORT", control_port.to_string())
         .env("HELPIE_CONTROL_TOKEN", control_token)
+        .env("HELPIE_SHELL_PID", std::process::id().to_string())
         .env("HELPIE_NO_BROWSER", "1")
         .env("HELPIE_DATA_DIR", data_dir())
         .current_dir(exe.parent()?);
@@ -205,6 +212,10 @@ fn spawn_backend(port: u16, control_port: u16, control_token: &str) -> Option<Ch
 //  Windows
 // --------------------------------------------------------------------------- //
 fn show_main(app: &AppHandle, port: u16, force: bool) {
+    if !force && !START_HIDDEN.load(Ordering::Relaxed) {
+        show_companion(app, port);
+        return;
+    }
     let base = base_url(port);
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -287,6 +298,7 @@ fn show_tiny(app: &AppHandle, port: u16) {
         .maximizable(false)
         .always_on_top(true)
         .skip_taskbar(true)
+        .content_protected(true)
         .focused(true)
         .visible(false)
         .build();
@@ -369,6 +381,7 @@ fn show_overlay(app: &AppHandle, port: u16) {
                         .minimizable(false)
                         .always_on_top(true)
                         .skip_taskbar(true)
+                        .content_protected(true)
                         .focused(false)
                         .visible(false)
                         .build();
@@ -395,13 +408,22 @@ fn show_overlay(app: &AppHandle, port: u16) {
 }
 
 fn hide_overlay(app: &AppHandle) {
-    COMPANION_ACTIVE.store(false, Ordering::Relaxed);
+    let _guard = DESK_PANEL_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let _lifecycle = COMPANION_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        COMPANION_ACTIVE.store(false, Ordering::Release);
+        #[cfg(windows)]
+        if let Some(gate) = app.try_state::<capture::CaptureGate>() {
+            gate.close();
+        }
+    }
+    for label in ["desk-chat", "desk-notes"] {
+        if let Some(window) = app.get_webview_window(label) {
+            hide_without_activation(&window);
+        }
+    }
     if let Some(window) = app.get_webview_window("voice-close") {
         hide_without_activation(&window);
-    }
-    #[cfg(windows)]
-    if let Some(session) = app.try_state::<capture::LiveCaptureSession>() {
-        session.stop();
     }
     let state = app.state::<OverlayWindows>();
     let handles = state.handles.lock().unwrap();
@@ -412,8 +434,19 @@ fn hide_overlay(app: &AppHandle) {
     }
 }
 
+fn chat_can_expand(visible: bool, companion_active: bool) -> bool {
+    visible && companion_active
+}
+
 fn show_companion(app: &AppHandle, port: u16) {
-    COMPANION_ACTIVE.store(true, Ordering::Relaxed);
+    {
+        let _lifecycle = COMPANION_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        if let Some(gate) = app.try_state::<capture::CaptureGate>() {
+            gate.open();
+        }
+        COMPANION_ACTIVE.store(true, Ordering::Release);
+    }
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.hide();
     }
@@ -422,6 +455,195 @@ fn show_companion(app: &AppHandle, port: u16) {
     }
     show_overlay(app, port);
     show_voice_close(app, port);
+}
+
+fn desktop_action_rect_in_work_area(rect: [i32; 4], work: [i32; 4]) -> bool {
+    rect[0] < rect[2] && rect[1] < rect[3] && work[0] < work[2] && work[1] < work[3]
+        && rect[0] >= work[0] && rect[1] >= work[1]
+        && rect[2] <= work[2] && rect[3] <= work[3]
+}
+
+#[cfg(windows)]
+fn desktop_action_work_area() -> Option<[i32; 4]> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, value: *mut c_void, flags: u32) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut rect = [0i32; 4];
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, rect.as_mut_ptr().cast(), 0) };
+    (ok != 0).then_some(rect)
+}
+
+#[cfg(windows)]
+fn desktop_action_window_rect(window: &WebviewWindow) -> Option<[i32; 4]> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut i32) -> i32;
+    }
+    let hwnd = window.hwnd().ok()?.0 as *mut c_void;
+    let mut rect = [0i32; 4];
+    let ok = unsafe { IsWindowVisible(hwnd) != 0 && GetWindowRect(hwnd, rect.as_mut_ptr()) != 0 };
+    ok.then_some(rect)
+}
+
+// A small stop control shown without taking focus from the reviewed window.
+fn show_desktop_action(app: &AppHandle, port: u16) -> bool {
+    #[cfg(not(windows))]
+    return false;
+    #[cfg(windows)]
+    let Some(work) = desktop_action_work_area() else { return false };
+    let Some(monitor) = app.primary_monitor().ok().flatten() else { return false };
+    let window = if let Some(existing) = app.get_webview_window("desktop-action") {
+        existing
+    } else {
+        let Ok(url) = Url::parse(&format!("{}/?view=desktop-action", base_url(port))) else { return false };
+        let Ok(window) = WebviewWindowBuilder::new(app, "desktop-action", WebviewUrl::External(url))
+            .title("Helpie desktop action")
+            .decorations(false).inner_size(250.0, 54.0).resizable(false)
+            .always_on_top(true).skip_taskbar(true).content_protected(true)
+            .focused(false).visible(false).build() else { return false };
+        window
+    };
+    let scale = monitor.scale_factor();
+    let width = (250.0 * scale).round() as u32;
+    let height = (54.0 * scale).round() as u32;
+    let margin = (16.0 * scale).round() as i32;
+    #[cfg(windows)]
+    {
+        let Some(x) = work[2].checked_sub(width as i32).and_then(|v| v.checked_sub(margin)) else { return false };
+        let Some(y) = work[3].checked_sub(height as i32).and_then(|v| v.checked_sub(margin)) else { return false };
+        if x < work[0] || y < work[1]
+            || window.set_size(PhysicalSize::new(width, height)).is_err()
+            || window.set_position(PhysicalPosition::new(x, y)).is_err()
+        {
+            hide_without_activation(&window);
+            return false;
+        }
+        show_interactive_without_activation(&window);
+        let mut valid = false;
+        for _ in 0..20 {
+            valid = desktop_action_window_rect(&window).is_some_and(|rect| {
+                desktop_action_work_area() == Some(work)
+                    && desktop_action_rect_in_work_area(rect, work)
+                    && rect[0].abs_diff(x) <= 4 && rect[1].abs_diff(y) <= 4
+                    && i64::from(rect[2]) - i64::from(rect[0]) >= i64::from(width)
+                    && i64::from(rect[3]) - i64::from(rect[1]) >= i64::from(height)
+            });
+            if valid { break; }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !valid {
+            hide_without_activation(&window);
+            return false;
+        }
+    }
+    if window.eval("window.helpieDesktopIndicatorReady?.()").is_err() {
+        hide_without_activation(&window);
+        return false;
+    }
+    true
+}
+
+fn show_desk_panel(app: &AppHandle, port: u16, label: &str) -> bool {
+    let Some(monitor) = app.primary_monitor().ok().flatten() else { return false };
+    let chat = label == "desk-chat";
+    if chat && !COMPANION_ACTIVE.load(Ordering::Relaxed) {
+        show_companion(app, port);
+    }
+    let view = if chat { "chat" } else { "notes" };
+    let window = if let Some(existing) = app.get_webview_window(label) {
+        existing
+    } else {
+        let Ok(url) = Url::parse(&format!("{}/?view={view}&panel=1", base_url(port))) else { return false };
+        let Ok(window) = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+            .title(if chat { "Helpie Chat" } else { "Helpie Notebook" })
+            .decorations(!chat).inner_size(560.0, 460.0).always_on_top(true).skip_taskbar(true).content_protected(true)
+            .focused(false).visible(false).build() else { return false };
+        window
+    };
+    let scale = monitor.scale_factor();
+    let gap = (72.0 * scale) as i32;
+    let width = ((if chat { 440.0 } else { 560.0 }) * scale).min(monitor.size().width as f64) as u32;
+    let height = ((if chat { if CHAT_EXPANDED.load(Ordering::Relaxed) { 360.0 } else { 94.0 } } else { 460.0 }) * scale).min((monitor.size().height as i32 - gap - 48).max(1) as f64) as u32;
+    if window.set_size(PhysicalSize::new(width, height)).is_err() || window.set_position(PhysicalPosition::new(
+        monitor.position().x + (monitor.size().width - width) as i32 / 2,
+        monitor.position().y + gap,
+    )).is_err() { return false; }
+    if chat {
+        if window.show().is_err() { return false; }
+        let _ = window.set_focus();
+        let _ = window.eval("window.helpieChatReopened?.(); document.getElementById('input')?.focus()");
+    } else {
+        show_interactive_without_activation(&window);
+        if !window.is_visible().unwrap_or(false) { return false; }
+    }
+    true
+}
+
+fn paper_card_label(action: &str, prefix: &str) -> Option<String> {
+    let id = action.strip_prefix(prefix)?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    Some(format!("paper-{id}"))
+}
+
+fn notify_paper_closed(port: u16, label: &str) {
+    let Some(id) = label.strip_prefix("paper-") else { return };
+    if paper_card_label(&format!("card-close-{id}"), "card-close-").is_none() { return; }
+    let Some(token) = PAPER_CONTROL_TOKEN.get() else { return };
+    let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)) else { return };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let request = format!("POST /api/note-cards/native-closed/{id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Helpie-Control-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(request.as_bytes());
+}
+
+// Native decorations supply the Windows drag, resize, keyboard and close behavior.
+// Show without activation, then allow normal interaction when the user clicks.
+fn show_paper_card(app: &AppHandle, port: u16, action: &str) -> bool {
+    let Some(label) = paper_card_label(action, "card-open-") else { return false };
+    if app.get_webview_window(&label).is_some() { return true; }
+    let count = app.webview_windows().keys().filter(|key| key.starts_with("paper-")).count();
+    if count >= 8 { return false; }
+    let Some(monitor) = app.primary_monitor().ok().flatten() else { return false };
+    let id = &label[6..];
+    let Ok(url) = Url::parse(&format!("{}/?view=note-card&id={id}", base_url(port))) else { return false };
+    let scale = monitor.scale_factor();
+    let screen = monitor.size();
+    let width = (480.0 * scale).round() as u32;
+    let height = (440.0 * scale).round() as u32;
+    let width = width.min(screen.width.saturating_sub((24.0 * scale) as u32));
+    let height = height.min(screen.height.saturating_sub((80.0 * scale) as u32));
+    if width < 200 || height < 140 { return false; }
+    let Ok(window) = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        .title("Helpie Paper").decorations(true).resizable(true)
+        .always_on_top(true).skip_taskbar(true).content_protected(true)
+        .inner_size(width as f64 / scale, height as f64 / scale)
+        .focused(false).visible(false).build() else { return false };
+    let offset = (count as f64 * 26.0 * scale).round() as u32;
+    let margin = (16.0 * scale).round() as u32;
+    let x = screen.width.saturating_sub(width.saturating_add(margin).saturating_add(offset));
+    let y = margin.saturating_add(offset).min(screen.height.saturating_sub(height));
+    let pos = monitor.position();
+    if window.set_position(PhysicalPosition::new(pos.x + x as i32, pos.y + y as i32)).is_err() {
+        let _ = window.destroy();
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        extern "system" { fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32; }
+        let Ok(hwnd) = window.hwnd() else { let _ = window.destroy(); return false };
+        unsafe { ShowWindow(hwnd.0 as *mut c_void, 4); } // SW_SHOWNOACTIVATE
+    }
+    #[cfg(not(windows))]
+    if window.show().is_err() { let _ = window.destroy(); return false; }
+    true
 }
 
 // A small interactive window leaves the full-screen annotation layer click-through.
@@ -435,17 +657,20 @@ fn show_voice_close(app: &AppHandle, port: u16) {
         let Ok(window) = WebviewWindowBuilder::new(app, "voice-close", WebviewUrl::External(url))
             .title("Close Helpie companion")
             .decorations(false).transparent(true).shadow(false).resizable(false)
-            .always_on_top(true).skip_taskbar(true).focused(false).visible(false).build()
+            .always_on_top(true).skip_taskbar(true).content_protected(true)
+            .focused(false).visible(false).build()
             else { return };
         window
     };
     let scale = monitor.scale_factor();
     let size = (36.0 * scale).round() as u32;
     let position = monitor.position();
-    let x = position.x + (monitor.size().width as i32 / 2) + (130.0 * scale).round() as i32;
+    let toolbar_width = (308.0 * scale).round() as u32;
+    let x = position.x + ((monitor.size().width as i32 / 2) + (130.0 * scale).round() as i32)
+        .min(monitor.size().width.saturating_sub(toolbar_width) as i32);
     let y = position.y + (24.0 * scale).round() as i32;
     let _ = window.set_position(PhysicalPosition::new(x, y));
-    let _ = window.set_size(PhysicalSize::new((142.0 * scale).round() as u32, size));
+    let _ = window.set_size(PhysicalSize::new(toolbar_width, size));
     show_interactive_without_activation(&window);
 }
 
@@ -674,12 +899,20 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
     }
 
     let mut supplied_token = None;
+    let mut supplied_generation = None;
     let mut duplicate_token = false;
     for line in lines {
         if line.is_empty() {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("x-helpie-capture-generation") {
+                if supplied_generation.is_some() || value.trim().parse::<u64>().is_err() {
+                    write_control_error(&mut stream, 400);
+                    return;
+                }
+                supplied_generation = value.trim().parse::<u64>().ok();
+            }
             if name.eq_ignore_ascii_case("x-helpie-control-token") {
                 if supplied_token.is_some() {
                     duplicate_token = true;
@@ -702,6 +935,25 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
         .next()
         .unwrap_or("")
         .to_string();
+    if paper_card_label(&action, "card-open-").is_some()
+        || paper_card_label(&action, "card-close-").is_some()
+    {
+        if method != "GET" || target != format!("/{action}") {
+            write_control_error(&mut stream, 405);
+            return;
+        }
+        let _guard = PAPER_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let success = if action.starts_with("card-open-") {
+            show_paper_card(app, port, &action)
+        } else {
+            paper_card_label(&action, "card-close-")
+                .and_then(|label| app.get_webview_window(&label))
+                .is_some_and(|window| window.close().is_ok())
+        };
+        if !success { write_control_error(&mut stream, 503); return; }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        return;
+    }
     if action == "capture" {
         if method != "POST" || target != "/capture" {
             let _ = stream.write_all(
@@ -742,155 +994,87 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
         );
         return;
     }
-    if action == "capture-start" {
-        if method != "GET" || target != "/capture-start" {
-            let _ = stream.write_all(
-                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+    if action == "capture-primary-once" {
+        if method != "POST" || target != "/capture-primary-once" || supplied_generation.is_none() {
+            let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
-        if !COMPANION_ACTIVE.load(Ordering::Relaxed) {
-            let _ = stream.write_all(
-                b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+        if !COMPANION_ACTIVE.load(Ordering::Acquire) {
+            let _ = stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
         #[cfg(windows)]
-        let result = match app.try_state::<capture::LiveCaptureSession>() {
-            Some(session) => session.start().map_err(|_| ()),
-            None => Err(()),
-        };
-        #[cfg(not(windows))]
-        let result: Result<(), ()> = Err(());
-        if result.is_ok() && !COMPANION_ACTIVE.load(Ordering::Relaxed) {
-            #[cfg(windows)]
-            if let Some(session) = app.try_state::<capture::LiveCaptureSession>() {
-                session.stop();
+        {
+            let gate = app.state::<capture::CaptureGate>();
+            let deadline = Instant::now() + Duration::from_secs(7);
+            let Some(permit) = gate.begin(supplied_generation.unwrap()) else {
+                let _ = stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            };
+            let result = permit.run_bounded(Duration::from_secs(5), capture::capture_primary);
+            if permit.is_cancelled() || !COMPANION_ACTIVE.load(Ordering::Acquire) {
+                let _ = stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
             }
-            let _ = stream.write_all(
-                b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
-            return;
+            match result {
+                Ok(Some(frame)) => {
+                    let safe_target: String = frame.target.chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
+                        .take(100).collect();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nX-Helpie-Captured-At: {}\r\nX-Helpie-Capture-Target: {}\r\nConnection: close\r\n\r\n",
+                        frame.png.len(), frame.captured_at_ms, safe_target
+                    );
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    if !permit.is_cancelled() && stream.write_all(header.as_bytes()).is_ok() {
+                        for chunk in frame.png.chunks(64 * 1024) {
+                            if permit.is_cancelled() || Instant::now() >= deadline || stream.write_all(chunk).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let _ = stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                Err(_) => {
+                    let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
         }
-        let response: &[u8] = if result.is_ok() {
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-        } else {
-            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        };
-        let _ = stream.write_all(response);
+        #[cfg(not(windows))]
+        let _ = stream.write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
     if action == "capture-stop" {
-        if method != "POST" || target != "/capture-stop" {
-            let _ = stream.write_all(
-                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+        if method != "POST" || target != "/capture-stop" || supplied_generation.is_none() {
+            let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
         #[cfg(windows)]
-        if let Some(session) = app.try_state::<capture::LiveCaptureSession>() {
-            session.stop();
-        }
-        let _ = stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        app.state::<capture::CaptureGate>().cancel_generation(supplied_generation.unwrap());
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
     if action == "capture-status" {
         if method != "GET" || target != "/capture-status" {
-            let _ = stream.write_all(
-                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+            let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
         #[cfg(windows)]
-        {
-            let status = app.try_state::<capture::LiveCaptureSession>();
-            let (active, fresh, captured_at, target_name) = status
-                .as_ref()
-                .map(|session| session.status())
-                .unwrap_or((false, false, None, String::new()));
-            let target_name: String = target_name
-                .chars()
-                .filter(|character| {
-                    character.is_ascii_alphanumeric() || *character == ' ' || *character == '-'
-                })
-                .take(100)
-                .collect();
-            let body = "ok";
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nX-Helpie-Companion-Active: {}\r\nX-Helpie-Capture-State: {}\r\nX-Helpie-Frame-Ready: {}\r\nX-Helpie-Captured-At: {}\r\nX-Helpie-Capture-Target: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                if COMPANION_ACTIVE.load(Ordering::Relaxed) { "yes" } else { "no" },
-                if active && COMPANION_ACTIVE.load(Ordering::Relaxed) { "active" } else { "off" },
-                if fresh { "yes" } else { "no" },
-                captured_at.map(|value| value.to_string()).unwrap_or_default(),
-                target_name,
-                body,
-            );
-            let _ = stream.write_all(header.as_bytes());
-        }
+        let generation = app.state::<capture::CaptureGate>().generation();
         #[cfg(not(windows))]
-        let _ = stream.write_all(
-            b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        let generation = 0;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Helpie-Companion-Active: {}\r\nX-Helpie-Capture-Generation: {}\r\nConnection: close\r\n\r\n",
+            if COMPANION_ACTIVE.load(Ordering::Acquire) { "yes" } else { "no" }, generation
         );
-        return;
-    }
-    if matches!(action.as_str(), "capture-latest" | "capture-fresh" | "capture-buffer") {
-        if method != "GET" || !matches!(target, "/capture-latest" | "/capture-fresh" | "/capture-buffer") {
-            let _ = stream.write_all(
-                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
-            return;
-        }
-        #[cfg(windows)]
-        {
-            if !COMPANION_ACTIVE.load(Ordering::Relaxed) {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                return;
-            }
-            let frame = app
-                .try_state::<capture::LiveCaptureSession>()
-                .and_then(|session| if action == "capture-buffer" { session.latest() }
-                          else { session.latest_or_fresh(action == "capture-latest") });
-            if !COMPANION_ACTIVE.load(Ordering::Relaxed) {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                return;
-            }
-            if let Some(frame) = frame {
-                let target_name: String = frame
-                    .target
-                    .chars()
-                    .filter(|character| {
-                        character.is_ascii_alphanumeric() || *character == ' ' || *character == '-'
-                    })
-                    .take(100)
-                    .collect();
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nX-Helpie-Captured-At: {}\r\nX-Helpie-Capture-Target: {}\r\nConnection: close\r\n\r\n",
-                    frame.png.len(), frame.captured_at_ms, target_name
-                );
-                if stream.write_all(header.as_bytes()).is_ok() {
-                    let _ = stream.write_all(&frame.png);
-                }
-            } else {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 425 Too Early\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = stream.write_all(
-            b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
+        let _ = stream.write_all(header.as_bytes());
         return;
     }
     if !matches!(
         action.as_str(),
-        "full" | "focus" | "companion" | "tiny" | "hide-tiny" | "overlay" | "hide-overlay" | "quit"
+        "full" | "focus" | "companion" | "desk-chat" | "desk-notes" | "expand-chat" | "hide-chat" | "tiny" | "hide-tiny" | "overlay" | "hide-overlay" | "desktop-action" | "hide-desktop-action" | "quit"
     ) {
         let _ = stream
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -907,10 +1091,47 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
     match action.as_str() {
         "full" | "focus" => show_main(app, port, true),
         "companion" => show_companion(app, port),
+        "desk-chat" | "desk-notes" => {
+            let _guard = DESK_PANEL_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if !show_desk_panel(app, port, &action) {
+                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        }
+        "expand-chat" | "hide-chat" => {
+            let _guard = DESK_PANEL_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let success = app.get_webview_window("desk-chat").is_some_and(|window| {
+                if action == "hide-chat" {
+                    window.hide().is_ok()
+                } else {
+                    if !chat_can_expand(window.is_visible().unwrap_or(false), COMPANION_ACTIVE.load(Ordering::Relaxed)) {
+                        return false;
+                    }
+                    let success = window.set_size(tauri::LogicalSize::new(440.0, 360.0)).is_ok();
+                    if success { CHAT_EXPANDED.store(true, Ordering::Relaxed); }
+                    success
+                }
+            });
+            if !success {
+                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        }
         "tiny" => show_tiny(app, port),
         "hide-tiny" => hide_tiny(app),
         "overlay" => show_overlay(app, port),
         "hide-overlay" => hide_overlay(app),
+        "desktop-action" => {
+            if !show_desktop_action(app, port) {
+                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        }
+        "hide-desktop-action" => {
+            if let Some(window) = app.get_webview_window("desktop-action") {
+                hide_without_activation(&window);
+            }
+        }
         "quit" => app.exit(0),
         _ => {}
     }
@@ -932,10 +1153,28 @@ fn token_matches(supplied: &str, expected: &str) -> bool {
 
 #[cfg(test)]
 mod control_tests {
-    use super::{health_request, read_control_headers, TcpListener, TcpStream};
+    use super::{chat_can_expand, desktop_action_rect_in_work_area, health_request, read_control_headers, TcpListener, TcpStream};
     use std::io::Write;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn expansion_requires_visible_chat_and_active_companion() {
+        assert!(chat_can_expand(true, true));
+        assert!(!chat_can_expand(false, true));
+        assert!(!chat_can_expand(true, false));
+        assert!(!chat_can_expand(false, false));
+    }
+
+    #[test]
+    fn desktop_stop_control_must_fit_inside_work_area() {
+        let work = [-1920, 0, 0, 1040];
+        assert!(desktop_action_rect_in_work_area([-280, 970, -30, 1024], work));
+        assert!(!desktop_action_rect_in_work_area([-280, 1000, -30, 1054], work));
+        assert!(!desktop_action_rect_in_work_area([10, 10, 260, 64], work));
+        assert!(!desktop_action_rect_in_work_area([-280, 970, -280, 1024], work));
+        assert!(!desktop_action_rect_in_work_area([0, 0, 1, 1], [0, 0, 0, 0]));
+    }
 
     /// Regression: the backend answers 421 to any Host that is not exactly
     /// `127.0.0.1:<port>`, so a port-less Host silently stopped the shell from
@@ -1048,6 +1287,7 @@ fn boot(app: AppHandle) {
         );
         return;
     };
+    let _ = PAPER_CONTROL_TOKEN.set(control_token.clone());
     let control = start_control(app.clone(), port, control_token.clone()).unwrap_or(0);
     log(&format!(
         "boot: backend port {port}, control port {control}"
@@ -1149,7 +1389,7 @@ fn main() {
             handles: Mutex::new(Vec::new()),
         });
     #[cfg(windows)]
-    let builder = builder.manage(capture::LiveCaptureSession::default());
+    let builder = builder.manage(capture::CaptureGate::default());
     builder
         .setup(|app| {
             let handle = app.handle().clone();
@@ -1173,7 +1413,7 @@ fn main() {
                     .inner_size(MAIN_W, MAIN_H)
                     .min_inner_size(760.0, 520.0)
                     .center()
-                    .visible(!hidden)
+                    .focused(false).visible(false)
                     .build()
                 {
                     Ok(window) => window,
@@ -1205,6 +1445,12 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label().starts_with("paper-") && matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+                if let Some(port) = current_port(window.app_handle()) {
+                    let label = window.label().to_owned();
+                    std::thread::spawn(move || notify_paper_closed(port, &label));
+                }
+            }
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
@@ -1226,8 +1472,8 @@ fn main() {
                     }
                 }
                 #[cfg(windows)]
-                if let Some(session) = app.try_state::<capture::LiveCaptureSession>() {
-                    session.stop();
+                if let Some(session) = app.try_state::<capture::CaptureGate>() {
+                    session.cancel();
                 }
             }
         });

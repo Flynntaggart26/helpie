@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
+use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::graphics_capture_picker::GraphicsCapturePicker;
@@ -23,288 +23,454 @@ use windows_capture::settings::{
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
 #[cfg(test)]
+mod gate_tests {
+    use super::{valid_dimensions, CaptureGate, MAX_PIXELS};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn rejects_parallel_and_cancels_without_reusing_old_frames() {
+        let gate = CaptureGate::default();
+        gate.open();
+        let generation = gate.generation();
+        let first = gate.begin(generation).expect("first request");
+        assert!(gate.begin(generation).is_none());
+        gate.cancel();
+        assert!(first.cancelled.load(Ordering::Acquire));
+        assert!(gate.begin(gate.generation()).is_none());
+        drop(first);
+        assert!(gate.begin(generation).is_none());
+        let second = gate.begin(gate.generation()).expect("next request");
+        assert!(!second.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn close_reopen_rejects_delayed_requests_and_cancels_old_permits() {
+        let gate = CaptureGate::default();
+        gate.open();
+        let old_generation = gate.generation();
+        let permit = gate.begin(old_generation).unwrap();
+        gate.close();
+        gate.open();
+        assert!(permit.is_cancelled());
+        drop(permit);
+        assert!(gate.begin(old_generation).is_none());
+        assert!(gate.begin(gate.generation()).is_some());
+    }
+
+    #[test]
+    fn delayed_consent_cancel_cannot_cancel_a_new_generation() {
+        let gate = CaptureGate::default();
+        gate.open();
+        let old_generation = gate.generation();
+        gate.cancel_generation(old_generation);
+        let current = gate.begin(gate.generation()).unwrap();
+        gate.cancel_generation(old_generation);
+        assert!(!current.is_cancelled());
+    }
+
+    #[test]
+    fn timed_out_worker_keeps_gate_until_it_drains() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let gate = CaptureGate::default();
+        gate.open();
+        let permit = gate.begin(gate.generation()).unwrap();
+        let (release, wait) = mpsc::channel();
+        let (started, started_rx) = mpsc::channel();
+        let start = Instant::now();
+        let result = permit.run_bounded(Duration::from_millis(500), move |_| {
+            let _ = started.send(());
+            let _ = wait.recv();
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(permit);
+        assert!(gate.begin(gate.generation()).is_none());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.begin(gate.generation()).is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_and_oversized_dimensions() {
+        assert!(!valid_dimensions(0, 10));
+        assert!(!valid_dimensions(-1, 10));
+        assert!(valid_dimensions(4096, (MAX_PIXELS / 4096) as i32));
+        assert!(!valid_dimensions(4096, (MAX_PIXELS / 4096 + 1) as i32));
+    }
+}
+
+#[cfg(test)]
 #[test]
 #[ignore = "requires the interactive Windows equation fixture"]
 fn capture_equation_fixture() {
+    use std::ffi::c_void;
+    use windows_capture::settings::GraphicsCaptureItemType;
     use windows_capture::window::Window;
-    let pid: u32 = std::env::var("HELPIE_FIXTURE_PID").unwrap().parse().unwrap();
+
+    // Preserve the HRESULT that windows-capture otherwise reduces to ItemConvertFailed.
+    struct ProbeWindow(Window, mpsc::Sender<i32>);
+    impl TryInto<GraphicsCaptureItemType> for ProbeWindow {
+        type Error = String;
+        fn try_into(self) -> Result<GraphicsCaptureItemType, Self::Error> {
+            let result: Result<GraphicsCaptureItemType, _> = self.0.try_into();
+            let code = result.as_ref().err().map_or(0, |error| error.code().0);
+            let _ = self.1.send(code);
+            result.map_err(|error| error.to_string())
+        }
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+        fn GetLastError() -> u32;
+        fn GetCurrentProcessId() -> u32;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: *mut c_void,
+            attr: u32,
+            value: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let pid: u32 = std::env::var("HELPIE_FIXTURE_PID")
+        .unwrap()
+        .parse()
+        .unwrap();
     let window = Window::from_name(&format!("Helpie equation fixture {pid}")).unwrap();
     assert_eq!(window.process_id().unwrap(), pid);
+    let hwnd = window.as_raw_hwnd();
+    let (mut session, mut cloaked) = (0, 0u32);
+    let (visible, iconic, session_ok, session_error, current_session, dwm_hr) = unsafe {
+        let visible = IsWindowVisible(hwnd);
+        let iconic = IsIconic(hwnd);
+        let session_ok = ProcessIdToSessionId(pid, &mut session);
+        let session_error = if session_ok == 0 { GetLastError() } else { 0 };
+        let mut current_session = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut current_session);
+        (
+            visible,
+            iconic,
+            session_ok,
+            session_error,
+            current_session,
+            DwmGetWindowAttribute(hwnd, 14, &mut cloaked as *mut _ as *mut c_void, 4),
+        )
+    };
+    eprintln!("Fixture HWND={hwnd:p} PID={pid} session={session} session_ok={session_ok} session_error={session_error} current_session={current_session} visible={visible} iconic={iconic} cloaked={cloaked} DWM=0x{:08X}", dwm_hr as u32);
     let (width, height) = (window.width().unwrap(), window.height().unwrap());
+    let (probe_tx, probe_rx) = mpsc::channel();
     let start = Instant::now();
-    let (png, _) = capture_item(window, "fixture".into(), width, height, None)
-        .unwrap().unwrap();
-    eprintln!("Window frame encoded in {:?}", start.elapsed());
-    std::fs::write(std::env::var("HELPIE_FIXTURE_PNG").unwrap(), png).unwrap();
+    let result = capture_item(
+        ProbeWindow(window, probe_tx),
+        "fixture".into(),
+        width,
+        height,
+        None,
+        CursorCaptureSettings::WithoutCursor,
+    );
+    let hr = probe_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("conversion was not reached");
+    eprintln!("CreateForWindow HRESULT=0x{:08X}", hr as u32);
+    assert_eq!(hr, 0, "Windows rejected the synthetic fixture capture");
+    assert!(
+        visible != 0
+            && iconic == 0
+            && session_ok != 0
+            && session == current_session
+            && dwm_hr == 0
+            && cloaked == 0,
+        "fixture is not eligible for capture"
+    );
+    let (png, _) = result.unwrap().unwrap();
+    assert!(png.len() >= 24 && &png[..8] == b"\x89PNG\r\n\x1a\n");
+    let encoded_width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+    let encoded_height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    eprintln!(
+        "Fixture window {width}x{height}, PNG {encoded_width}x{encoded_height}, capture {:?}",
+        start.elapsed()
+    );
+    // Decode only in memory. The fixture has a blue swatch and an orange swatch
+    // in separate regions, plus black equation ink below each swatch.
+    let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    let sample = |x: u32, y: u32| {
+        let px = x * info.width / 800;
+        let py = y * info.height / 450;
+        let index = ((py * info.width + px) * 4) as usize;
+        &pixels[index..index + 4]
+    };
+    assert_eq!(&sample(70, 55)[..3], &[24, 96, 220]);
+    assert_eq!(&sample(440, 55)[..3], &[232, 112, 24]);
+    assert_eq!(&sample(250, 55)[..3], &[255, 255, 255]);
+    let ink_in_region = |left: u32, right: u32| {
+        (130..175)
+            .flat_map(|y| (left..right).map(move |x| (x, y)))
+            .filter(|&(x, y)| sample(x, y)[..3].iter().all(|&c| c < 80))
+            .count()
+    };
+    let (first, second) = (ink_in_region(35, 270), ink_in_region(405, 680));
+    assert!(
+        first > 50 && second > 50,
+        "equation ink missing: {first}, {second}"
+    );
+    eprintln!(
+        "Verified synthetic swatches and separate equation regions: {first}, {second} ink samples"
+    );
+
+    // Exercise the production selection and crop code with the actual WGC
+    // bytes over a pipe. No image is saved or included in process arguments.
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let python = std::env::var("HELPIE_FIXTURE_PYTHON").expect("set fixture Python with Pillow");
+    let script = r#"
+import sys, time
+from io import BytesIO
+from PIL import Image
+from core.scribble import region_from_stroke, crop_frame
+data = sys.stdin.buffer.read()
+bounds = (0, 0, 800, 450)
+points = [(390,115),(470,115),(550,115),(620,115),(700,115),
+          (700,150),(700,190),(620,190),(550,190),(470,190),
+          (390,190),(390,150),(390,115)]
+start = time.perf_counter()
+region = region_from_stroke(points, bounds)
+assert region == (390,115,700,190), region
+selection = dict(status='selected', bounds=bounds, region=region)
+crop = crop_frame(data, selection, bounds)
+assert crop is not None
+elapsed = (time.perf_counter() - start) * 1000
+with Image.open(BytesIO(data)) as source, Image.open(BytesIO(crop)) as result:
+    expected = source.crop(region)
+    assert result.size == (310,75) and result.tobytes() == expected.tobytes()
+    rgb = result.convert('RGB')
+    ink = sum(max(rgb.getpixel((x,y))) < 80 for y in range(75) for x in range(310))
+    assert ink > 50, ink
+assert crop_frame(data, selection, (0,0,801,450)) is None
+print(f'Production right-equation selection/crop: 310x75, {ink} ink pixels, {elapsed:.2f} ms')
+"#;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let mut child = Command::new(python)
+        .args(["-c", script])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&png).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "production crop check failed");
+    eprint!("{}", String::from_utf8_lossy(&output.stdout));
 }
 
 type CaptureError = Box<dyn Error + Send + Sync>;
 const LIVE_FRAME_MAX_WIDTH: u32 = 1600;
 const LIVE_FRAME_MAX_PIXELS: u64 = 8 * 1024 * 1024;
-const LIVE_FRAME_INTERVAL: Duration = Duration::from_secs(1);
-const LIVE_FRAME_TTL: Duration = Duration::from_secs(3);
 
-#[derive(Clone)]
+fn valid_dimensions(width: i32, height: i32) -> bool {
+    width > 0 && height > 0 && u64::from(width as u32) * u64::from(height as u32) <= MAX_PIXELS
+}
+
 pub struct LatestFrame {
     pub png: Vec<u8>,
     pub captured_at_ms: u128,
     pub target: String,
-    captured_at: Instant,
 }
 
-type SharedLatestFrame = Arc<Mutex<Option<LatestFrame>>>;
-
-struct LiveCaptureFlags {
-    latest: SharedLatestFrame,
-    target: String,
+/// One request may own the gate, including while a timed-out WGC worker drains.
+#[derive(Default)]
+pub struct CaptureGate {
+    state: Arc<Mutex<GateState>>,
 }
 
-/// Owns one opt-in, primary-monitor capture session and only its newest frame.
-/// The encoded frame is memory-only and becomes unavailable after three seconds.
-pub struct LiveCaptureSession {
-    control: Mutex<Option<CaptureControl<LiveFrameCapture, CaptureError>>>,
-    latest: SharedLatestFrame,
-    target: Mutex<Option<String>>,
-    running: Arc<AtomicBool>,
-    fresh_frame: Mutex<()>,
+#[derive(Default)]
+struct GateState {
+    active: bool,
+    generation: u64,
+    current: Option<Arc<AtomicBool>>,
 }
 
-impl Default for LiveCaptureSession {
-    fn default() -> Self {
-        Self {
-            control: Mutex::new(None),
-            latest: Arc::new(Mutex::new(None)),
-            target: Mutex::new(None),
-            running: Arc::new(AtomicBool::new(false)),
-            fresh_frame: Mutex::new(()),
-        }
-    }
+pub struct CapturePermit {
+    state: Arc<Mutex<GateState>>,
+    cancelled: Arc<AtomicBool>,
 }
 
-impl LiveCaptureSession {
-    pub fn start(&self) -> Result<(), String> {
-        let mut control = self
-            .control
-            .lock()
-            .map_err(|_| "capture state unavailable")?;
-        if control
-            .as_ref()
-            .is_some_and(|session| !session.is_finished())
-        {
-            return Ok(());
-        }
-        if let Some(finished) = control.take() {
-            let _ = finished.wait();
-        }
-        *self
-            .latest
-            .lock()
-            .map_err(|_| "capture state unavailable")? = None;
-
-        let monitor = Monitor::primary().map_err(|_| "primary display unavailable")?;
-        let target = monitor.name().unwrap_or_else(|_| "Primary display".into());
-        let target_label = target.clone();
-        let settings = Settings::new(
-            monitor,
-            CursorCaptureSettings::WithoutCursor,
-            DrawBorderSettings::WithBorder,
-            SecondaryWindowSettings::Exclude,
-            MinimumUpdateIntervalSettings::Custom(LIVE_FRAME_INTERVAL),
-            DirtyRegionSettings::ReportAndRender,
-            ColorFormat::Rgba8,
-            LiveCaptureFlags {
-                latest: self.latest.clone(),
-                target,
-            },
-        );
-        let session = LiveFrameCapture::start_free_threaded(settings)
-            .map_err(|_| "Windows screen capture could not start")?;
-        let mut stored_target = self
-            .target
-            .lock()
-            .map_err(|_| "capture state unavailable")?;
-        *stored_target = Some(target_label);
-        *control = Some(session);
-        self.running.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    pub fn status(&self) -> (bool, bool, Option<u128>, String) {
-        let active = self.running.load(Ordering::Acquire)
-            && self
-                .control
-                .lock()
-                .map(|control| {
-                    control
-                        .as_ref()
-                        .is_some_and(|session| !session.is_finished())
-                })
-                .unwrap_or(false);
-        let mut latest = self
-            .latest
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let fresh = active
-            && latest
-                .as_ref()
-                .is_some_and(|frame| frame.captured_at.elapsed() <= LIVE_FRAME_TTL);
-        if !fresh {
-            *latest = None;
-        }
-        let frame_time = latest.as_ref().map(|frame| frame.captured_at_ms);
-        let target = self
-            .target
-            .lock()
-            .ok()
-            .and_then(|target| target.clone())
-            .unwrap_or_default();
-        (active, fresh, frame_time, target)
-    }
-
-    pub fn latest(&self) -> Option<LatestFrame> {
-        let active = self.running.load(Ordering::Acquire)
-            && self
-                .control
-                .lock()
-                .ok()?
-                .as_ref()
-                .is_some_and(|session| !session.is_finished());
-        if !active {
-            if let Ok(mut latest) = self.latest.lock() {
-                *latest = None;
-            }
-            return None;
-        }
-        let mut latest = self.latest.lock().ok()?;
-        let fresh = latest
-            .as_ref()
-            .is_some_and(|frame| frame.captured_at.elapsed() <= LIVE_FRAME_TTL);
-        if !fresh {
-            *latest = None;
-            return None;
-        }
-        latest.clone()
-    }
-
-    /// Return the buffered frame if it is recent, otherwise take a fresh
-    /// primary-monitor frame. This method is called only for an explicit
-    /// screen question from the companion.
-    pub fn latest_or_fresh(&self, allow_cached: bool) -> Option<LatestFrame> {
-        let _fresh_frame = self.fresh_frame.lock().ok()?;
-        let active = self.running.load(Ordering::Acquire)
-            && self
-                .control
-                .lock()
-                .ok()?
-                .as_ref()
-                .is_some_and(|session| !session.is_finished());
-        if !active {
-            return None;
-        }
-        if allow_cached {
-            if let Some(frame) = self.latest() {
-                return Some(frame);
+impl CaptureGate {
+    pub fn open(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if !state.active {
+                state.generation = state.generation.wrapping_add(1);
+                state.active = true;
             }
         }
-        let monitor = Monitor::primary().ok()?;
-        let width = monitor.width().ok()?;
-        let height = monitor.height().ok()?;
-        let target = monitor.name().unwrap_or_else(|_| "Primary display".into());
-        let (png, target) = capture_item(
-            monitor,
-            target,
-            width as i32,
-            height as i32,
-            Some(self.running.clone()),
-        )
-        .ok()??;
-        if !self.running.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(LatestFrame {
-            png,
-            captured_at_ms: now_ms(),
-            target,
-            captured_at: Instant::now(),
-        })
     }
 
-    pub fn stop(&self) {
-        self.running.store(false, Ordering::Release);
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = None;
+    pub fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.active = false;
+            Self::invalidate(&mut state);
         }
-        if let Ok(mut target) = self.target.lock() {
-            *target = None;
+    }
+
+    fn invalidate(state: &mut GateState) {
+        state.generation = state.generation.wrapping_add(1);
+        if let Some(cancelled) = state.current.as_ref() {
+            cancelled.store(true, Ordering::Release);
         }
-        let session = self
-            .control
-            .lock()
-            .ok()
-            .and_then(|mut control| control.take());
-        if let Some(session) = session {
-            let _ = session.stop();
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state.lock().map(|state| state.generation).unwrap_or(0)
+    }
+
+    pub fn begin(&self, generation: u64) -> Option<Arc<CapturePermit>> {
+        let mut state = self.state.lock().ok()?;
+        if !state.active || state.generation != generation || state.current.is_some() {
+            return None;
         }
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = None;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.current = Some(cancelled.clone());
+        Some(Arc::new(CapturePermit {
+            state: self.state.clone(),
+            cancelled,
+        }))
+    }
+
+    pub fn cancel(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            Self::invalidate(&mut state);
+        }
+    }
+
+    pub fn cancel_generation(&self, generation: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.generation == generation {
+                Self::invalidate(&mut state);
+            }
         }
     }
 }
 
+impl CapturePermit {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// WGC startup and stop can block inside the Windows library. Keep the
+    /// permit in the worker until both have returned, even after a timeout.
+    pub fn run_bounded<T, F>(
+        self: &Arc<Self>,
+        timeout: Duration,
+        work: F,
+    ) -> Result<T, CaptureError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<AtomicBool>) -> Result<T, CaptureError> + Send + 'static,
+    {
+        let deadline = Instant::now() + timeout;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker_permit = self.clone();
+        std::thread::Builder::new()
+            .name("helpie-primary-capture".into())
+            .spawn(move || {
+                let result = if worker_permit.is_cancelled() {
+                    Err("capture cancelled".into())
+                } else {
+                    work(worker_permit.cancelled.clone())
+                };
+                let _ = sender.send(result);
+                // The worker owns the permit until WGC has fully stopped.
+                drop(worker_permit);
+            })?;
+        loop {
+            if self.is_cancelled() {
+                return Err("capture cancelled".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.cancelled.store(true, Ordering::Release);
+                return Err("screen capture timed out".into());
+            }
+            match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                Ok(result) if !self.is_cancelled() => return result,
+                Ok(_) => return Err("capture cancelled".into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("capture worker failed".into())
+                }
+            }
+        }
+    }
+}
+
+pub fn capture_primary(cancelled: Arc<AtomicBool>) -> Result<Option<LatestFrame>, CaptureError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let monitor = Monitor::primary().map_err(|_| "primary display unavailable")?;
+    let width = monitor.width().map_err(|_| "primary display unavailable")?;
+    let height = monitor
+        .height()
+        .map_err(|_| "primary display unavailable")?;
+    let target = monitor.name().unwrap_or_else(|_| "Primary display".into());
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let result = capture_item(
+        monitor,
+        target,
+        width as i32,
+        height as i32,
+        Some(cancelled.clone()),
+        CursorCaptureSettings::WithoutCursor,
+    )?;
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    Ok(result.map(|(png, target)| LatestFrame {
+        png,
+        target,
+        captured_at_ms: now_ms(),
+    }))
+}
+
+impl Drop for CapturePermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            if state
+                .current
+                .as_ref()
+                .is_some_and(|value| Arc::ptr_eq(value, &self.cancelled))
+            {
+                state.current = None;
+            }
+        }
+    }
+}
 fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
 }
-
-struct LiveFrameCapture {
-    latest: SharedLatestFrame,
-    target: String,
-    last_frame: Instant,
-}
-
-impl GraphicsCaptureApiHandler for LiveFrameCapture {
-    type Flags = LiveCaptureFlags;
-    type Error = CaptureError;
-
-    fn new(context: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            latest: context.flags.latest,
-            target: context.flags.target,
-            last_frame: Instant::now() - LIVE_FRAME_INTERVAL,
-        })
-    }
-
-    fn on_frame_arrived(
-        &mut self,
-        frame: &mut Frame<'_>,
-        _control: InternalCaptureControl,
-    ) -> Result<(), Self::Error> {
-        if self.last_frame.elapsed() < LIVE_FRAME_INTERVAL {
-            return Ok(());
-        }
-        self.last_frame = Instant::now();
-        let width = frame.width();
-        let height = frame.height();
-        let pixel_count = u64::from(width) * u64::from(height);
-        if width == 0 || height == 0 || pixel_count > MAX_PIXELS {
-            return Ok(());
-        }
-        let encoded = encode_downscaled_png(frame)?;
-        let latest = LatestFrame {
-            png: encoded,
-            captured_at_ms: now_ms(),
-            target: self.target.clone(),
-            captured_at: Instant::now(),
-        };
-        if let Ok(mut current) = self.latest.lock() {
-            *current = Some(latest);
-        }
-        Ok(())
-    }
-}
-
 fn scaled_dimensions(width: u32, height: u32) -> (u32, u32) {
     let pixels = u64::from(width) * u64::from(height);
     let scale_width = f64::from(LIVE_FRAME_MAX_WIDTH) / f64::from(width);
@@ -381,7 +547,7 @@ impl GraphicsCaptureApiHandler for OneFrameCapture {
         if self
             .cancelled
             .as_ref()
-            .is_some_and(|cancelled| !cancelled.load(Ordering::Acquire))
+            .is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
         {
             control.stop();
             return Ok(());
@@ -397,6 +563,13 @@ impl GraphicsCaptureApiHandler for OneFrameCapture {
         }
 
         let encoded = encode_downscaled_png(frame)?;
+        if encoded.len() > 40 * 1024 * 1024 {
+            let _ = self
+                .sender
+                .send(Err("encoded capture exceeds the limit".into()));
+            control.stop();
+            return Ok(());
+        }
 
         let _ = self.sender.send(Ok(encoded));
         control.stop();
@@ -412,7 +585,30 @@ pub fn capture_one_frame() -> Result<Option<(Vec<u8>, String)>, CaptureError> {
     };
     let target_name = picked.item.DisplayName()?.to_string();
     let (width, height) = picked.size()?;
-    capture_item(picked, target_name, width, height, None)
+    if !valid_dimensions(width, height) {
+        return Err("selected capture target exceeds the size limit".into());
+    }
+    // The picker owns a thread-affine HWND guard and must remain on this thread.
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let settings = Settings::new(
+        picked,
+        CursorCaptureSettings::Default,
+        DrawBorderSettings::Default,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Rgba8,
+        OneFrameCaptureFlags {
+            sender,
+            cancelled: None,
+        },
+    );
+    OneFrameCapture::start(settings)?;
+    match receiver.recv() {
+        Ok(Ok(image)) => Ok(Some((image, target_name))),
+        Ok(Err(message)) => Err(message.into()),
+        Err(_) => Err("Windows screen capture failed".into()),
+    }
 }
 
 fn capture_item<T>(
@@ -421,30 +617,60 @@ fn capture_item<T>(
     width: i32,
     height: i32,
     cancelled: Option<Arc<AtomicBool>>,
+    cursor: CursorCaptureSettings,
 ) -> Result<Option<(Vec<u8>, String)>, CaptureError>
 where
-    T: TryInto<windows_capture::settings::GraphicsCaptureItemType>,
+    T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
 {
-    if width <= 0 || height <= 0 || u64::from(width as u32) * u64::from(height as u32) > MAX_PIXELS
-    {
+    if !valid_dimensions(width, height) {
         return Err("selected capture target exceeds the size limit".into());
     }
 
     let (sender, receiver) = mpsc::sync_channel(1);
     let settings = Settings::new(
         item,
-        CursorCaptureSettings::Default,
+        cursor,
         DrawBorderSettings::Default,
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Rgba8,
-        OneFrameCaptureFlags { sender, cancelled },
+        OneFrameCaptureFlags {
+            sender,
+            cancelled: cancelled.clone(),
+        },
     );
-    OneFrameCapture::start(settings)?;
-    match receiver.recv() {
-        Ok(Ok(image)) => Ok(Some((image, target_name))),
-        Ok(Err(message)) => Err(message.into()),
-        Err(_) => Ok(None),
+    if cancelled
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Ok(None);
     }
+    let control = OneFrameCapture::start_free_threaded(settings)?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let result = loop {
+        if cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            break Ok(None);
+        }
+        if Instant::now() >= deadline {
+            break Err("screen capture timed out".into());
+        }
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(image)) => break Ok(Some((image, target_name))),
+            Ok(Err(message)) => break Err(message.into()),
+            Err(mpsc::RecvTimeoutError::Timeout) if !control.is_finished() => continue,
+            Err(_) => break Err("Windows screen capture failed".into()),
+        }
+    };
+    let _ = control.stop();
+    if cancelled
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Ok(None);
+    }
+    result
 }

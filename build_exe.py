@@ -39,6 +39,19 @@ def assert_no_local_state(package_dir: Path) -> None:
                 and "plugins" in relative.parts):
             raise RuntimeError(f"Refusing package with plugin runtime state: {relative}")
 
+
+def assert_porcupine_data(package_dir: Path) -> None:
+    """Require the model and Windows keywords used by the wake-word listener."""
+    root = package_dir / "_internal" / "pvporcupine"
+    for relative in (
+        "lib/common/porcupine_params.pv",
+        "resources/keyword_files/windows/jarvis_windows.ppn",
+        "resources/keyword_files/windows/computer_windows.ppn",
+    ):
+        path = root / relative
+        if not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError(f"Missing Porcupine runtime data: {relative}")
+
 # Hidden imports that PyInstaller might miss
 HIDDEN_IMPORTS = [
     "config",
@@ -90,11 +103,32 @@ HIDDEN_IMPORTS = [
     "webbrowser",
 ]
 
+# Runtime assets are enumerated so caches and local state cannot be copied
+# from the source directories into either package format.
+CORE_RUNTIME_FILES = (
+    "action_policy.py", "actions.py", "approval_drafts.py", "audit.py",
+    "autostart.py", "brain.py", "clipboard.py", "config.py",
+    "desktop_guard.py", "desktop_inspection.py", "desktop_plan.py", "dictation.py", "documents.py", "dpapi_secrets.py",
+    "file_review.py", "focus_question.py", "focus_target.py", "history.py", "lesson_recall.py", "lesson_session.py", "llm.py", "memory.py", "notify.py",
+    "plugin_policy.py", "plugin_schema.json", "plugin_state.py", "plugins.py",
+    "ptt_shortcut.py", "recall_links.py", "recycle_broker.py", "reminders.py", "routines.py", "screen_grounding.py",
+    "scribble.py", "scroll_anchor.py", "server.py", "shell.py", "speech_sync.py", "suggestion_policy.py", "updater.py",
+    "geometry_steps.py", "math_teaching.py", "teaching_profile.py", "note_scene.py", "scene_budget.py", "visual_notes.py", "voice.py",
+    "viewport_guard.py", "windows_file_identity.py", "wintools.py",
+)
+UI_RUNTIME_FILES = (
+    "profile-preview.js",
+    "desktop-progress.js",
+    "suggestion-view.js",
+    "geometry-plot.js",
+    "index.html", "style.css", "app.js", "geometry-edit.js", "note-pdf.js", "note-svg.js", "note-card.js", "note-3d.js", "note-2d.js", "scene-view.js", "focus-marks.js", "lesson-controls.js",
+)
+
 # Data files to include (source -> dest in bundle)
 DATA_FILES = [
     ("VERSION", "."),
-    ("ui", "ui"),
-    ("core", "core"),
+    *((f"ui/{name}", "ui") for name in UI_RUNTIME_FILES),
+    *((f"core/{name}", "core") for name in CORE_RUNTIME_FILES),
     ("basla.bat", "."),
     ("requirements.txt", "."),
     (".env.example", "."),
@@ -131,12 +165,14 @@ def build():
     # Add hidden imports
     for imp in HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", imp])
+    cmd.extend(["--collect-binaries", "pvporcupine", "--collect-data", "pvporcupine"])
 
     # Add data files
     for src, dst in DATA_FILES:
         src_path = ROOT / src
-        if src_path.exists():
-            cmd.extend(["--add-data", f"{src_path};{dst}"])
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Missing runtime asset: {src_path}")
+        cmd.extend(["--add-data", f"{src_path};{dst}"])
 
     # Only package reviewed plugin source and manifests. Never copy runtime
     # state such as clipboard history or per-user plugin settings from source.
@@ -161,6 +197,7 @@ def build():
         print("Build failed!")
         sys.exit(1)
     assert_no_local_state(dist_dir / "Helpie")
+    assert_porcupine_data(dist_dir / "Helpie")
     print("\nBuild successful!")
     print(f"Output: {dist_dir / 'Helpie' / 'Helpie.exe'}")
 

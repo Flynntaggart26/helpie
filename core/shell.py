@@ -11,15 +11,36 @@ Everything here degrades to a no-op when Helpie runs the old way
 from __future__ import annotations
 
 import os
+import threading
 import time
-import urllib.request
-import urllib.error
+from contextlib import contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
 
 try:  # imported from the app root in helpie.py, from core/ in server.py
     import config
 except Exception:  # pragma: no cover
     config = None
+
+
+@contextmanager
+def _local_http(port: int, path: str, token: str, timeout: float, *,
+                method: str = "GET", generation: str | None = None):
+    """Connect directly to the shell over loopback without proxies or redirects."""
+    connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
+    headers = {"X-Helpie-Control-Token": token}
+    if generation is not None:
+        headers["X-Helpie-Capture-Generation"] = generation
+    try:
+        connection.request(method, "/" + path, body=b"" if method == "POST" else None,
+                           headers=headers)
+        response = connection.getresponse()
+        try:
+            yield response
+        finally:
+            response.close()
+    finally:
+        connection.close()
 
 
 def _read_port_file() -> str:
@@ -59,11 +80,7 @@ def request(action: str, timeout: float = 2.5) -> bool:
     if port is None or not token:
         return False
     try:
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/{action}",
-            headers={"X-Helpie-Control-Token": token},
-        )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _local_http(port, action, token, timeout) as response:
             return 200 <= int(response.status) < 300
     except Exception:
         return False
@@ -84,14 +101,8 @@ def capture_one_frame(timeout: float = 300.0) -> tuple[bool, tuple[bytes, str] |
             return True, None
         return None
 
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/capture",
-        data=b"",
-        headers={"X-Helpie-Control-Token": token},
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _local_http(port, "capture", token, timeout, method="POST") as response:
             if response.status == 204:
                 return True, None
             if response.status != 200 or response.headers.get_content_type() != "image/png":
@@ -101,93 +112,119 @@ def capture_one_frame(timeout: float = 300.0) -> tuple[bool, tuple[bytes, str] |
                 return True, None
             target = response.headers.get("X-Helpie-Capture-Target", "")[:200]
             return True, (image, target)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 204:
-            return True, None
-        return True, None
     except Exception:
         # The shell was configured for this run; fail closed instead of taking
         # an unconsented Pillow desktop screenshot after a transport failure.
         return True, None
 
 
-def start_live_capture(timeout: float = 2.5) -> bool:
-    """Start local companion capture; the native shell requires the companion visible."""
-    return request("capture-start", timeout=timeout)
+MAX_CAPTURE_BYTES = 40 * 1024 * 1024
+_capture_lock = threading.Lock()
+_capture_generation = 0
+_capture_blocked = False
 
 
-def stop_live_capture(timeout: float = 2.5) -> bool:
-    """Stop and clear the native companion frame buffer."""
-    port = control_port()
-    token = os.environ.get("HELPIE_CONTROL_TOKEN", "").strip()
-    if port is None or not token:
-        return False
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/capture-stop",
-        data=b"",
-        headers={"X-Helpie-Control-Token": token},
-        method="POST",
-    )
+def _native_capture_generation(port: int, token: str, timeout: float) -> str | None:
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status == 200
+        with _local_http(port, "capture-status", token, timeout) as response:
+            value = response.headers.get("X-Helpie-Capture-Generation", "")
+            return value if response.status == 200 and value.isascii() and value.isdecimal() and int(value) < 2**64 else None
     except Exception:
-        return False
+        return None
 
 
-def live_capture_status(timeout: float = 2.5) -> dict | None:
-    """Read capture metadata without returning any screen pixels."""
+def capture_primary_once(timeout: float = 5.0) -> tuple[bytes, dict] | None:
+    """Request exactly one primary-display frame from the authenticated shell.
+
+    Call only for a consented explicit screen request or a verified selection.
+    A failed request is never retried and never falls back to another capture.
+    """
+    deadline = time.monotonic() + max(0.1, min(timeout, 10.0))
+    with _capture_lock:
+        if _capture_blocked:
+            return None
+        local_generation = _capture_generation
     port = control_port()
     token = os.environ.get("HELPIE_CONTROL_TOKEN", "").strip()
     if port is None or not token:
         return None
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/capture-status",
-        headers={"X-Helpie-Control-Token": token},
-    )
+    generation = _native_capture_generation(port, token, max(0.01, deadline - time.monotonic()))
+    with _capture_lock:
+        if generation is None or _capture_blocked or local_generation != _capture_generation:
+            return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return {
-                "companion_active": response.headers.get("X-Helpie-Companion-Active") == "yes",
-                "active": response.headers.get("X-Helpie-Capture-State") == "active",
-                "frame_ready": response.headers.get("X-Helpie-Frame-Ready") == "yes",
+        with _local_http(port, "capture-primary-once", token, remaining,
+                         method="POST", generation=generation) as response:
+            if response.status != 200 or response.headers.get_content_type() != "image/png":
+                return None
+            length = int(response.headers.get("Content-Length", "0"))
+            if not 8 <= length <= MAX_CAPTURE_BYTES:
+                return None
+            image = response.read(MAX_CAPTURE_BYTES + 1)
+            if len(image) != length or not image.startswith(b"\x89PNG\r\n\x1a\n"):
+                return None
+            with _capture_lock:
+                if _capture_blocked or local_generation != _capture_generation:
+                    return None
+            return image, {
                 "captured_at_ms": response.headers.get("X-Helpie-Captured-At", ""),
-                "target": response.headers.get("X-Helpie-Capture-Target", ""),
+                "target": response.headers.get("X-Helpie-Capture-Target", "Primary display")[:200],
             }
     except Exception:
         return None
 
 
-def capture_latest_frame(timeout: float = 3.0, *, fresh: bool = False, buffered: bool = False) -> tuple[bytes, dict] | None:
-    """Get one fresh frame, retrying briefly while a newly opened session warms up."""
+def start_live_capture(timeout: float = 2.5) -> bool:
+    """Legacy compatibility. Continuous capture is unavailable."""
+    return False
+
+
+def stop_live_capture(timeout: float = 2.5) -> bool:
+    """Cancel an in-flight one-shot capture when consent is revoked."""
+    global _capture_generation, _capture_blocked
+    with _capture_lock:
+        _capture_generation += 1
+        port = control_port()
+        token = os.environ.get("HELPIE_CONTROL_TOKEN", "").strip()
+        if port is None or not token:
+            return False
+        _capture_blocked = True
+        generation = _native_capture_generation(port, token, timeout)
+        if generation is None:
+            return False
+        try:
+            with _local_http(port, "capture-stop", token, timeout,
+                             method="POST", generation=generation) as response:
+                _capture_blocked = response.status != 200
+        except Exception:
+            pass
+        return not _capture_blocked
+
+
+def live_capture_status(timeout: float = 2.5) -> dict | None:
+    """Read companion availability without starting capture or returning pixels."""
     port = control_port()
     token = os.environ.get("HELPIE_CONTROL_TOKEN", "").strip()
     if port is None or not token:
         return None
-    deadline = time.monotonic() + max(0.1, min(timeout, 5.0))
-    while (remaining := deadline - time.monotonic()) > 0:
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/{'capture-buffer' if buffered else 'capture-fresh' if fresh else 'capture-latest'}",
-            headers={"X-Helpie-Control-Token": token},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=remaining) as response:
-                if response.status != 200 or response.headers.get_content_type() != "image/png":
-                    return None
-                image = response.read(40 * 1024 * 1024 + 1)
-                if len(image) > 40 * 1024 * 1024 or not image.startswith(b"\x89PNG\r\n\x1a\n"):
-                    return None
-                metadata = {
-                    "captured_at_ms": response.headers.get("X-Helpie-Captured-At", ""),
-                    "target": response.headers.get("X-Helpie-Capture-Target", "Primary display"),
-                }
-                return image, metadata
-        except urllib.error.HTTPError as exc:
-            if exc.code == 409:
+    try:
+        with _local_http(port, "capture-status", token, timeout) as response:
+            if response.status != 200:
                 return None
-            if exc.code != 425:
-                return None
-        except Exception:
-            return None
-        time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+            return {
+                "companion_active": response.headers.get("X-Helpie-Companion-Active") == "yes",
+                "active": False,
+                "frame_ready": False,
+                "target": "",
+                "captured_at_ms": "",
+            }
+    except Exception:
+        return None
+
+
+def capture_latest_frame(timeout: float = 3.0, *, fresh: bool = False, buffered: bool = False):
+    """Legacy passive callers cannot capture. Use capture_primary_once explicitly."""
     return None

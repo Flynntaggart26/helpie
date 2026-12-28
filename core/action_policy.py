@@ -35,6 +35,12 @@ class ProposedAction:
     risk: str = "reversible_local"
 
 
+def valid_desktop_text(value: object) -> bool:
+    """Allow a bounded, single-line Unicode value for explicit field insertion."""
+    return (isinstance(value, str) and 1 <= len(value) <= 500
+            and not any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in value))
+
+
 def review_model_action(name: str, args: object) -> ProposedAction | None:
     """Accept only simple, single actions with complete, printable targets."""
     fields = {"open_app": ("app", "Open app"), "close_app": ("app", "Close app"),
@@ -110,6 +116,51 @@ def review_direct_action(name: str, args: object) -> ProposedAction | None:
         return ProposedAction(name=name, args={}, preview="Permanently empty the Recycle Bin",
                               risk="destructive")
     return review_model_action(name, args)
+
+
+def review_desktop_step(name: str, args: object, source: str) -> ProposedAction | None:
+    """Review a plan step without granting permission to execute it."""
+    if source not in {"direct", "model"} or not isinstance(args, dict):
+        return None
+    review = review_direct_action if source == "direct" else review_model_action
+    if name == "open_app":
+        proposal = review(name, args)
+        # The ordinary launcher also accepts executable names. Plans may only
+        # launch these reviewed applications.
+        apps = {"notepad", "calculator", "calc", "chrome", "edge", "firefox",
+                "word", "excel", "paint", "visual studio code", "vs code",
+                "not defteri", "hesap makinesi", "boya"}
+        if proposal and proposal.args["app"].casefold() in apps:
+            return proposal
+    if name == "verify_window":
+        proposal = review("switch_window", args)
+        if proposal and not _sensitive_desktop_label(proposal.args["name"]):
+            return ProposedAction(name, dict(proposal.args), f"Verify window: {proposal.args['name']}")
+    if name == "draft_text" and set(args) == {"window", "field", "text"}:
+        window = review("switch_window", {"name": args["window"]})
+        field, text = args["field"], args["text"]
+        if not window or not valid_desktop_text(field) or len(field) > 120 or not valid_desktop_text(text):
+            return None
+        # Limit drafts to explicitly named document editing surfaces.
+        allowed_fields = {"text editor", "document body", "document text", "draft text",
+                          "editor", "text area", "metin düzenleyici", "metin alanı",
+                          "belge gövdesi", "taslak metin"}
+        if (field.casefold() not in allowed_fields or _sensitive_desktop_label(field)
+                or _sensitive_desktop_label(window.args["name"])):
+            return None
+        clean = {"window": window.args["name"], "field": field, "text": text}
+        return ProposedAction(name, clean, f"Draft in {field}: {text}")
+    return None
+
+
+def _sensitive_desktop_label(value: str) -> bool:
+    normalized = "".join(c for c in unicodedata.normalize("NFKD", value.casefold())
+                         if not unicodedata.combining(c))
+    terms = ("password", "passwd", "passcode", "credential", "secret", "api key",
+             "credit card", "payment", "bank", "checkout", "login", "sign in",
+             "send", "publish", "delete", "şifre", "sifre", "parola", "kredi",
+             "ödeme", "odeme", "banka", "gönder", "gonder", "yayımla", "silme")
+    return any(term in normalized for term in terms)
 
 
 def confirmation(text: str) -> str | None:

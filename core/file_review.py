@@ -218,6 +218,11 @@ class ReviewDrafts:
             self._generation += 1
             self._draft = None
 
+    def has_pending(self) -> bool:
+        """Report a live confirmation without exposing its target or token."""
+        with self._lock:
+            return bool(self._draft and time.monotonic() < self._draft[1])
+
     def confirm(self, token: str) -> None:
         with self._lock:
             self._generation += 1

@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import queue
 import secrets  # Load the standard library module before adding the bundled core directory.
 import subprocess
 import sys
@@ -193,41 +194,51 @@ def main() -> None:
     print(f"Helpie running at {url}  (version {updater.current_version()})")
 
     # Global hotkey: summon the desktop companion without opening full chat.
-    push_to_talk_held = threading.Event()
+    from ptt_shortcut import PushToTalkGate
 
-    companion_opened = threading.Event()
+    push_to_talk_gate = PushToTalkGate()
 
     def hotkey() -> None:
         if shell.available():
-            if shell.request("companion"):
-                companion_opened.set()
-            else:
+            if not shell.request("companion"):
                 if not focus_window():
                     open_window(url)
         else:
             open_tiny_window(url + "?view=tiny")
 
-    def space_event(event) -> bool:
-        if event.event_type == "up" and push_to_talk_held.is_set():
-            push_to_talk_held.clear()
-            app.stop_push_to_talk()
-            return False
-        if event.event_type != "down" or not companion_opened.is_set():
-            return True
-        if push_to_talk_held.is_set():
-            return False
-        if any(keyboard.is_pressed(key) for key in ("ctrl", "alt", "shift", "windows")):
-            return True
-        status = shell.live_capture_status(timeout=.15)
-        if not status or not status.get("companion_active"):
-            if status:
-                companion_opened.clear()
-            return True
-        push_to_talk_held.set()
-        app.start_push_to_talk()
-        return False
+    def watch_talk_availability() -> None:
+        while not app._closing:
+            try:
+                user32 = ctypes.windll.user32
+                toolbar = user32.FindWindowW(None, "Close Helpie companion")
+                ready = bool(toolbar and user32.IsWindowVisible(toolbar))
+                if ready:
+                    status = shell.live_capture_status(timeout=.15)
+                    ready = bool(status and status.get("companion_active"))
+                push_to_talk_gate.set_ready(ready)
+            except Exception:
+                push_to_talk_gate.set_ready(False)
+            time.sleep(.3)
+
+    def run_talk_actions() -> None:
+        while not app._closing:
+            try:
+                action, token = push_to_talk_gate.actions.get(timeout=.3)
+            except queue.Empty:
+                continue
+            if action == "start" and push_to_talk_gate.current(token):
+                try:
+                    status = shell.live_capture_status(timeout=.15)
+                except Exception:
+                    status = None
+                if status and status.get("companion_active") and push_to_talk_gate.current(token):
+                    app.start_push_to_talk(lambda: push_to_talk_gate.current(token))
+            elif action == "stop":
+                app.stop_push_to_talk()
 
     try:
+        if os.environ.get("HELPIE_NO_HOTKEY") == "1":
+            raise ImportError("Hotkeys disabled for this run")
         import keyboard
 
         hotkey_combo = app.cfg.get("hotkey", "ctrl+h")
@@ -235,10 +246,43 @@ def main() -> None:
             threading.Thread(target=hotkey, daemon=True).start()
 
         keyboard.add_hotkey(hotkey_combo, summon_async, suppress=True, trigger_on_release=True)
+        if shell.available():
+            ctrl_down = False
+            tap_started = last_tap = -1.0
+
+            def detect_type_shortcut(event) -> None:
+                nonlocal ctrl_down, tap_started, last_tap
+                now = time.monotonic()
+                if event.name not in ("ctrl", "left ctrl", "right ctrl"):
+                    tap_started = last_tap = -1.0
+                elif event.event_type == "down":
+                    if not ctrl_down:
+                        ctrl_down = True
+                        tap_started = now
+                        if any(keyboard.is_pressed(k) for k in ("shift", "alt", "windows")):
+                            tap_started = last_tap = -1.0
+                else:
+                    ctrl_down = False
+                    if tap_started >= 0 and now - tap_started <= .32:
+                        if last_tap >= 0 and now - last_tap <= .45:
+                            threading.Thread(target=shell.request, args=("desk-chat",), daemon=True).start()
+                            last_tap = -1.0
+                        else:
+                            last_tap = now
+                    else:
+                        last_tap = -1.0
+                    tap_started = -1.0
+
+            keyboard.hook(detect_type_shortcut, suppress=False)
         if os.environ.get("HELPIE_NO_VOICE") != "1":
-            keyboard.hook_key("space", space_event, suppress=True)
+            keyboard.add_hotkey("ctrl+alt+f9", lambda: app.listen_async("dictation"),
+                                suppress=True, trigger_on_release=True)
+            keyboard.hook(lambda event: push_to_talk_gate.event(event.name, event.event_type), suppress=True)
+            threading.Thread(target=watch_talk_availability, daemon=True, name="talk-availability").start()
+            threading.Thread(target=run_talk_actions, daemon=True, name="talk-shortcut").start()
     except Exception:
-        print("Global hotkey could not be registered.")
+        if os.environ.get("HELPIE_NO_HOTKEY") != "1":
+            print("Global hotkey could not be registered.")
 
     # greeting + automatic listening
     def start_flow() -> None:

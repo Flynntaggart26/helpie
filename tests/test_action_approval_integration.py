@@ -13,10 +13,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
 
 import brain
 import shell
+from screen_fixtures import DISPLAY, screen_frame
 
 
 class ApprovalIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
+        viewport = patch.object(brain.viewport_guard, "stamp", return_value=(0, 0, 0, 400, 300))
+        viewport.start()
+        self.addCleanup(viewport.stop)
+        display = patch.object(brain.actions, "foreground_primary_display", return_value=DISPLAY)
+        display.start()
+        self.addCleanup(display.stop)
         self.llm = Mock()
         self.llm.available = True
         self.llm.chat.return_value = '[[ACTION]] {"name":"open_app","args":{"app":"Calculator"}}'
@@ -31,7 +38,72 @@ class ApprovalIntegrationTests(unittest.TestCase):
         self.action = self.dispatch.start()
         self.addCleanup(self.dispatch.stop)
 
-    def test_companion_screen_solution_requests_and_renders_visual_answer(self) -> None:
+    def test_selected_right_equation_slope_maps_minus_sign(self):
+        from io import BytesIO
+        from PIL import Image, ImageDraw, ImageFont
+        import screen_grounding
+        import scribble
+
+        frame = Image.new("RGB", (400, 300), "white")
+        draw = ImageDraw.Draw(frame)
+        font = ImageFont.load_default(size=18)
+        draw.text((12, 80), "y = 2x + 1", font=font, fill="black")
+        box = draw.textbbox((210, 80), "y = -3x + 4", font=font)
+        draw.text((210, 80), "y = -3x + 4", font=font, fill="black")
+        out = BytesIO()
+        frame.save(out, "PNG")
+        _, meta = screen_frame()
+        selection = {"status": "selected", "window": (10, 20), "bounds": DISPLAY[1],
+                     "region": (100, 50, 390, 200), "valid": lambda: True}
+        selection["crop"] = scribble.crop_frame(out.getvalue(), selection, DISPLAY[1])
+        selection["frame_info"] = screen_grounding.frame_info(out.getvalue(), meta, (10, 20), DISPLAY)
+        selection["frame_info"]["viewport"] = (0, 0, 0, 400, 300)
+        line = {"kind": "underline", "x1": (box[0]-100)/290, "x2": (box[2]-100)/290,
+                "y1": (box[3]-50)/150, "y2": (box[3]-50)/150}
+        self.llm.vision.return_value = ("The slope is -3. [[HELPIE_VISUAL]]" +
+            json.dumps({"version": 1, "items": [line, {"kind": "equation", "x": .1,
+                                                       "y": .7, "text": "slope = -3"}]}))
+        self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
+        self.llm.provider = "ollama"
+        self.agent.on_event = Mock()
+        with patch.object(brain.actions, "selected_region_is_owned", return_value=True), \
+             patch.object(brain.actions, "selected_window_primary_display", return_value=DISPLAY), \
+             patch.object(shell, "live_capture_status", return_value={"companion_active": True}), \
+             patch.object(shell, "capture_primary_once") as capture:
+            answer = self.agent.handle("What is the slope?", source="companion", selection=selection)
+        self.assertIn("-3", answer)
+        capture.assert_not_called()
+        mark = next(c.args[0] for c in self.agent.on_event.call_args_list
+                    if c.args[0].get("type") == "visual_annotations")["items"][0]
+        minus = draw.textlength("y = ", font=font) + 210
+        self.assertLessEqual(mark["x1"] * 400, minus)
+        self.assertGreaterEqual(mark["x2"] * 400, minus + draw.textlength("-", font=font))
+        self.assertGreater(mark["y1"] * 300, box[3])
+
+    def test_connected_search_and_confirmed_browser_open(self) -> None:
+        github, notion = Mock(enabled=True, reviewed=True), Mock(enabled=False, reviewed=True)
+        url = "https://github.com/example/design"
+        github.instance.search_links.return_value = [("example/design", url, "Design notes")]
+        app = Mock()
+        app.plugins.plugins = {"github": github, "notion": notion}
+        app.history.current = "first"
+        self.agent._app = app
+        reply = self.agent.handle("bağlı uygulamalarda tasarım ara")
+        self.assertIn("1. [github] example/design", reply)
+        github.instance.search_links.assert_called_once()
+        self.assertEqual(github.instance.search_links.call_args.args, ("tasarım",))
+        self.assertEqual(github.instance.search_links.call_args.kwargs["settings"], {})
+        notion.instance.search_links.assert_not_called()
+        app.history.current = "other"
+        self.assertIn("latest", self.agent.handle("open result 1"))
+        app.history.current = "first"
+        self.assertIn(url, self.agent.handle("1. sonucu tarayıcıda aç"))
+        self.action.assert_not_called()
+        self.agent.handle("evet")
+        self.action.assert_called_once_with("open_url", {"url": url}, confirmed=True)
+
+    @patch.object(brain.actions, "foreground_window_identity", return_value=(10, 20))
+    def test_companion_screen_solution_requests_and_renders_visual_answer(self, foreground) -> None:
         self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
         self.llm.provider = "gemini"
         items = [{"kind": "underline", "x1": 0.1, "y1": 0.3, "x2": 0.8, "y2": 0.3},
@@ -39,18 +111,120 @@ class ApprovalIntegrationTests(unittest.TestCase):
         self.llm.vision.return_value = ("The answer is two. [[HELPIE_VISUAL]]```json\n"
                                         + json.dumps({"version": 1, "items": items}) + "\n```")
         self.agent.on_event = Mock()
-        with patch.object(shell, "capture_latest_frame", return_value=(b"synthetic", {"captured_at_ms": "0", "target": "test"})) as capture, \
+        with patch.object(shell, "capture_primary_once", return_value=screen_frame()) as capture, \
              patch.object(shell, "live_capture_status", return_value={"active": True, "companion_active": True}):
-            reply = self.agent.handle("bu soruyu çöz", source="companion")
-        self.assertEqual(reply, "The answer is two.")
-        capture.assert_called_once()
+            reply = self.agent.handle("soruyu çöz", source="companion")
+        self.assertEqual(reply, "The answer is two. This answer could not be verified locally.")
+        capture.assert_called_once_with(timeout=5.0)
+        self.llm.chat.assert_not_called()
         self.assertTrue(self.llm.vision.call_args.kwargs["annotate"])
         events = [call.args[0] for call in self.agent.on_event.call_args_list]
         visual = next(event for event in events if event.get("type") == "visual_annotations")
-        self.assertEqual([item["kind"] for item in visual["items"]], ["underline", "equation"])
+        self.assertEqual([item["kind"] for item in visual["items"]], ["underline"])
+
+    def test_chat_screen_writing_refers_to_companion_without_capture(self) -> None:
+        with patch.object(brain.actions, "capture_screen_context") as capture:
+            reply = self.agent.handle("Ekranıma merhaba yazar mısın?", source="chat")
+        self.assertIn("companion", reply)
+        capture.assert_not_called()
+        self.llm.vision.assert_not_called()
+
+    @patch.object(brain.actions, "foreground_window_identity", return_value=(10, 20))
+    def test_circle_reading_and_marking_route_by_intent(self, foreground) -> None:
+        self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
+        self.llm.provider = "ollama"
+        self.llm.vision.return_value = "A warning."
+        frame = screen_frame()
+        with patch.object(shell, "capture_primary_once", return_value=frame), \
+             patch.object(shell, "live_capture_status", return_value={"active": True, "companion_active": True}), \
+             patch.object(brain.actions, "capture_screen_context", return_value=frame) as chat_capture:
+            for request in ("what does the circle on my screen mean?", "ekrandaki çember ne demek",
+                            "please explain the circle on my screen", "ekrandaki çemberi açıkla"):
+                for source in ("chat", "companion"):
+                    with self.subTest(request=request, source=source):
+                        self.assertEqual(self.agent.handle(request, source=source), "A warning.")
+                        self.assertFalse(self.llm.vision.call_args.kwargs["annotate"])
+            for request in ("circle the error on my screen", "ekrandaki hatayı daire içine al",
+                            "ekrandaki hatayı daire içine alır mısın?"):
+                with self.subTest(request=request):
+                    self.assertIn("companion", self.agent.handle(request, source="chat"))
+                    self.assertIn("could not place a reliable mark", self.agent.handle(request, source="companion"))
+                    self.assertTrue(self.llm.vision.call_args.kwargs["annotate"])
+            self.assertEqual(chat_capture.call_count, 4)
+
+    def test_circle_requests_do_not_bypass_screen_consent(self) -> None:
+        with patch.object(shell, "capture_primary_once") as companion_capture, \
+             patch.object(brain.actions, "capture_screen_context") as chat_capture:
+            for request in ("what does the circle on my screen mean?", "ekrandaki hatayı daire içine al"):
+                for source in ("chat", "companion"):
+                    self.agent.handle(request, source=source, allow_screen_capture=False)
+            companion_capture.assert_not_called()
+            chat_capture.assert_not_called()
+            self.llm.vision.assert_not_called()
+
+    def test_visual_commands_without_screen_reference_do_not_capture(self) -> None:
+        self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
+        self.llm.chat.return_value = "Text answer."
+        with patch.object(shell, "capture_primary_once") as companion_capture, \
+             patch.object(brain.actions, "capture_screen_context") as chat_capture:
+            for request in ("circle the error", "underline this sentence",
+                            "mark the correct answer", "highlight the difference between a button and a checkbox",
+                            "circle the word button in this sentence", "şu cümledeki buton kelimesini işaretle"):
+                for source in ("chat", "companion"):
+                    with self.subTest(request=request, source=source):
+                        self.agent.handle(request, source=source)
+            companion_capture.assert_not_called()
+            chat_capture.assert_not_called()
+            self.llm.vision.assert_not_called()
+
+    @patch.object(brain.actions, "foreground_window_identity", return_value=(10, 20))
+    def test_companion_interface_marks_use_visible_context(self, foreground) -> None:
+        self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
+        self.llm.provider = "ollama"
+        self.llm.vision.return_value = "Done."
+        frame = screen_frame()
+        with patch.object(shell, "capture_primary_once", return_value=frame) as capture, \
+             patch.object(shell, "live_capture_status", return_value={"active": True, "companion_active": True}), \
+             patch.object(brain.actions, "capture_screen_context") as chat_capture:
+            for request in ("Highlight the red button", "Şu butonu işaretle"):
+                with self.subTest(request=request):
+                    self.assertIn("companion", self.agent.handle(request, source="chat"))
+                    self.assertIn("could not place a reliable mark", self.agent.handle(request, source="companion"))
+                    self.assertTrue(self.llm.vision.call_args.kwargs["annotate"])
+            self.assertEqual(capture.call_count, 2)
+            chat_capture.assert_not_called()
+
+    def test_screen_settings_questions_do_not_capture(self) -> None:
+        self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
+        with patch.object(shell, "capture_primary_once") as companion_capture, \
+             patch.object(brain.actions, "capture_screen_context") as chat_capture:
+            for request in ("what is screen resolution?", "explain screen time",
+                            "what is the screen resolution?", "ekran çözünürlüğü nedir?"):
+                for source in ("chat", "companion"):
+                    self.agent.handle(request, source=source)
+            companion_capture.assert_not_called()
+            chat_capture.assert_not_called()
+
+    def test_screen_writing_uses_fresh_frame_and_drops_marks_after_window_change(self) -> None:
+        self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
+        self.llm.provider = "gemini"
+        self.llm.vision.return_value = ('Hello. [[HELPIE_VISUAL]]'
+            '{"version":1,"items":[{"kind":"equation","x":0.2,"y":0.3,"text":"Hello"}]}')
+        self.agent.on_event = Mock()
+        with patch.object(brain.actions, "foreground_window_identity", return_value=(10, 20)) as foreground, \
+             patch.object(shell, "capture_primary_once", return_value=screen_frame()) as capture, \
+             patch.object(shell, "live_capture_status", return_value={"active": True, "companion_active": True}):
+            def change_window(*args, **kwargs):
+                foreground.return_value = (11, 20)
+                return 'Hello. [[HELPIE_VISUAL]]{"version":1,"items":[{"kind":"equation","x":0.2,"y":0.3,"text":"Hello"}]}'
+            self.llm.vision.side_effect = change_window
+            self.assertIn("Please ask again", self.agent.handle("Ekranıma merhaba yaz", source="companion"))
+        capture.assert_called_once_with(timeout=5.0)
+        self.assertTrue(self.llm.vision.call_args.kwargs["annotate"])
+        self.assertFalse(any(c.args[0].get("type") == "visual_annotations" for c in self.agent.on_event.call_args_list))
 
     def test_vague_question_does_not_capture_a_companion_frame(self) -> None:
-        with patch.object(shell, "capture_latest_frame") as capture:
+        with patch.object(shell, "capture_primary_once") as capture:
             self.agent.handle("bu soruyu çöz", source="companion")
         capture.assert_not_called()
         self.llm.vision.assert_not_called()
@@ -63,8 +237,8 @@ class ApprovalIntegrationTests(unittest.TestCase):
                                    ("Spreadsheet", "Where should I click?", "Next step")]:
             self.llm.vision.reset_mock()
             self.llm.vision.side_effect = ["Choose File.", "Choose New.", "Choose Blank."]
-            frames = [(f"{app}-{i}".encode(), {"captured_at_ms": "0"}) for i in range(3)]
-            with patch.object(shell, "capture_latest_frame", side_effect=frames) as capture, \
+            frames = [screen_frame(f"{app}-{i}") for i in range(3)]
+            with patch.object(shell, "capture_primary_once", side_effect=frames) as capture, \
                  patch.object(shell, "live_capture_status", return_value={"active": True, "companion_active": True}):
                 for command in (start, follow, follow):
                     self.agent.handle(command, source="companion")
@@ -73,12 +247,28 @@ class ApprovalIntegrationTests(unittest.TestCase):
                 foreground.return_value = (10, 20)
                 self.assertEqual(self.agent.handle("bitir", source="companion"), "Walkthrough ended.")
                 self.assertEqual(capture.call_count, 3)
-                self.assertTrue(all(call.kwargs["fresh"] for call in capture.call_args_list))
+                self.assertTrue(all(call.kwargs["timeout"] == 5.0 for call in capture.call_args_list))
             calls = self.llm.vision.call_args_list
             self.assertEqual([c.args[1] for c in calls], [f[0] for f in frames])
             self.assertIn("Choose New.", calls[-1].args[0])
             self.assertTrue(all(c.kwargs["annotate"] for c in calls))
             self.assertIsNone(self.agent._guide)
+
+    @patch.object(brain.actions, "foreground_window_identity", return_value=(10, 20))
+    def test_desktop_tour_uses_observed_subject_for_followup(self, foreground) -> None:
+        self.agent.cfg.update(screen_context_consent=True, companion_live_view_consent=True)
+        self.llm.provider = "ollama"
+        self.llm.vision.side_effect = ["A lighthouse stands by the water.", "Its beam guides ships."]
+        with patch.object(shell, "capture_primary_once", return_value=screen_frame()) as capture, \
+             patch.object(shell, "live_capture_status", return_value={"active": True, "companion_active": True}):
+            self.agent.handle("Masaüstümü tanıt", source="companion")
+            self.agent.handle("Bunu biraz daha aç", source="companion")
+            self.assertEqual(capture.call_count, 2)
+            self.assertTrue(all(c.kwargs["timeout"] == 5.0 for c in capture.call_args_list))
+            self.assertIn("lighthouse", self.llm.vision.call_args.args[0])
+            self.assertTrue(self.llm.vision.call_args.kwargs["annotate"])
+            self.agent.handle("bitir", source="companion")
+            self.assertFalse(self.agent.can_continue_guide())
 
     def test_approval_executes_once_and_cancel_prevents_execution(self) -> None:
         self.assertIn("Calculator", self.agent.handle("explain quantum theory"))
@@ -346,7 +536,7 @@ class ApprovalIntegrationTests(unittest.TestCase):
 
     def test_write_plugin_command_is_blocked_before_handler(self) -> None:
         handler = Mock(return_value="sent")
-        plugin = types.SimpleNamespace(enabled=True, instance=object(),
+        plugin = types.SimpleNamespace(enabled=True, reviewed=True, instance=object(),
             manifest=types.SimpleNamespace(name="email_calendar"),
             _api=types.SimpleNamespace(get_commands=lambda: {
                 "send_email": {"patterns": ["send email"], "handler": handler}}))
@@ -428,6 +618,70 @@ class ApprovalIntegrationTests(unittest.TestCase):
             handler.do_POST()
         self.assertEqual(handler._json.call_args.args[1], 400)
         self.assertNotIn("Private", str(handler._json.call_args))
+
+    def test_desktop_action_requires_visible_stop_control(self) -> None:
+        import server
+        handler = server.Handler.__new__(server.Handler)
+        handler.app = Mock()
+        handler.app.desktop_actions.status.return_value = {"state": "idle"}
+        handler.app.desktop_tasks.status.return_value = {"state": "idle", "task_id": None}
+        handler.path = "/api/desktop-actions/confirm"
+        handler._trusted_local_request = Mock(return_value=True)
+        handler._authorized_api = Mock(return_value=True)
+        handler._body = Mock(return_value={"token": "fixture-token"})
+        handler._json = Mock()
+        with patch.dict(server.os.environ, {"HELPIE_CONTROL_TOKEN": "fixture"}), \
+             patch.object(server.desktop_shell, "request", return_value=False):
+            handler.do_POST()
+        handler.app.desktop_actions.confirm.assert_not_called()
+        self.assertEqual(handler._json.call_args.args[1], 503)
+
+    def test_desktop_indicator_requires_ready_and_never_hides_new_action(self) -> None:
+        import server
+        app = Mock()
+        app.desktop_actions.status.return_value = {"state": "complete"}
+        app.desktop_tasks.status.return_value = {"state": "idle", "task_id": None}
+        app.desktop_indicator_ready.wait.return_value = False
+        with patch.dict(server.os.environ, {"HELPIE_CONTROL_TOKEN": "fixture"}), \
+             patch.object(server.desktop_shell, "request", return_value=True) as request:
+            with self.assertRaises(RuntimeError):
+                server._confirm_desktop_action(app, "token")
+            app.desktop_actions.confirm.assert_not_called()
+            self.assertEqual([call.args[0] for call in request.call_args_list],
+                             ["desktop-action", "hide-desktop-action"])
+            request.reset_mock()
+            app.desktop_actions.status.side_effect = [{"state": "complete"}, {"state": "armed"}]
+            server._hide_desktop_indicator_when_finished(app)
+            request.assert_not_called()
+
+    def test_desktop_action_requires_shell(self) -> None:
+        import server
+        app = Mock()
+        with patch.dict(server.os.environ, {"HELPIE_CONTROL_TOKEN": ""}):
+            with self.assertRaises(RuntimeError):
+                server._confirm_desktop_action(app, "token")
+        app.desktop_actions.confirm.assert_not_called()
+
+    def test_desktop_review_prepare_and_cancel_use_dedicated_routes(self) -> None:
+        import server
+        handler = server.Handler.__new__(server.Handler)
+        handler.app = Mock()
+        handler._trusted_local_request = Mock(return_value=True)
+        handler._authorized_api = Mock(return_value=True)
+        handler._body = Mock(return_value={"token": "fixture", "text": "şöyle"})
+        handler._json = Mock()
+        handler.path = "/api/desktop-actions/review"
+        handler.app.desktop_actions.review.return_value = [{"token": "control", "type": "insert", "name": "Field"}]
+        handler.do_POST()
+        handler.app.desktop_actions.review.assert_called_once_with("fixture")
+        handler.path = "/api/desktop-actions/prepare"
+        handler.app.desktop_actions.prepare.return_value = ("draft", "Preview")
+        handler.do_POST()
+        handler.app.desktop_actions.prepare.assert_called_once_with("fixture", "şöyle")
+        handler.path = "/api/desktop-actions/cancel"
+        handler.do_POST()
+        handler.app.desktop_actions.cancel.assert_called_once_with()
+        handler.app.desktop_actions.confirm.assert_not_called()
 
     def test_user_commands_route_through_direct_policy(self) -> None:
         with patch.object(brain.action_policy, "review_direct_action", wraps=brain.action_policy.review_direct_action) as review:

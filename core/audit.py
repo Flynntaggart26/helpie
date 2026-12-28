@@ -20,6 +20,17 @@ ROTATE_AT = 800
 _lock = threading.RLock()
 
 
+def desktop_step(task_id: str, index: int, state: str) -> None:
+    """Record only an opaque task identifier, step number and outcome."""
+    if (not isinstance(task_id, str) or len(task_id) != 32
+            or any(c not in "0123456789abcdef" for c in task_id)
+            or type(index) is not int or not 0 <= index < 8
+            or not isinstance(state, str) or state not in {"started", "complete", "paused", "stopped"}):
+        return
+    log(f"Desktop task {task_id} step {index + 1}: {state}",
+        ok=state in {"started", "complete"}, source="action")
+
+
 def _entry(action: str, detail: str, ok: bool, source: str) -> dict:
     has_detail = bool(str(detail or "").strip())
     return {

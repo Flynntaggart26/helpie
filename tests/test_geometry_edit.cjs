@@ -68,9 +68,12 @@ test("drag cancellation, undo, save and reopen keep the correct geometry", async
     "visual-point-select": { value: "" },
     "visual-note-status": { textContent: "" },
     "visual-note-title": { value: "Geometry", focus() {} },
+    "visual-note-body": { value: "" },
+    "toast": { textContent: "", hidden: true },
   };
   const sandbox = {
     HelpieGeometry: geometry,
+    HelpieSuggestion: require("../ui/suggestion-view.js"),
     document: { getElementById: id => elements[id] },
     window: { addEventListener() {}, confirm: () => true },
     items: sample(), JSON, Number, Math, URLSearchParams,

@@ -4,25 +4,51 @@ from __future__ import annotations
 import datetime as dt
 import contextvars
 import json
+import hashlib
 import math
 import random
 import re
 import time
 import threading
+from contextlib import nullcontext
 from pathlib import Path
+from types import MappingProxyType
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import actions
-import scroll_anchor
+import math_teaching
+import geometry_steps
+import teaching_profile
+import focus_question
+import viewport_guard
+import screen_grounding
+import scribble
 import action_policy
+from plugin_state import PLUGIN_STATE_LOCK
 import audit
 import documents
 import memory
 import routines
 import shutil
 import updater
-from llm import Brain as LlmBrain
+from llm import Brain as LlmBrain, VisionRequestError
+from dictation import Dictation, REVISION, EXPLICIT_REVISION
+
+# Used by the paper-card route for isolated, declarative model proposals.
+SCENE_PROTOCOL = (
+    "Create a simple educational schematic 3D illustration of the requested subject using only "
+    "declarative primitives. Answer briefly in English, then append [[HELPIE_SCENE]] and JSON. "
+    'Example: {"version":1,"schematic":true,"primitives":[{"id":"body","kind":"ellipsoid",'
+    '"position":[0,0,0],"scale":[2,1,1],"rotation":[0,0,0],"color":"#547f98"}],'
+    '"labels":[{"text":"Body","part":"body","position":[0,1,0]}],'
+    '"camera":{"yaw":-0.3,"pitch":0.2,"zoom":1}}. '
+    "Kinds are ellipsoid, box, cone, fin, cylinder, torus, pyramid. Scale is half-size, "
+    "rotation is XYZ radians. Use unique part IDs and attach each label to a part with a "
+    "position on that part. Use at most 64 parts, 16 labels and 4096 mesh vertices. "
+    "Positions must be within -10 to 10. Never include code, URLs, files or other fields. "
+    "If the subject cannot be represented faithfully, explain briefly without the marker."
+)
 
 GREETINGS = [
     "Hey! I'm here. What do you need?",
@@ -72,52 +98,125 @@ CONFIRM_NO = ("no", "nope", "cancel", "stop", "never mind", "don't",
               "hayır", "vazgeç", "iptal", "dur", "yok")
 
 VISUAL_REQUEST_RE = re.compile(
-    r"\b(?:write|put)\b.{0,80}\bon (?:my |the )?screen\b|\bekran[ae]\b.{0,80}\byaz\b|"
-    r"\b(?:point (?:to|at|out)|show me where|highlight|mark|circle|underline|"
-    r"draw (?:an? )?(?:arrow|circle|box|rectangle))\b|"
-    r"\b(?:işaretle|isaretle|vurgula|daire içine al|daire icine al|"
-    r"ok çiz|ok ciz|okla göster|okla goster|altını çiz|altini ciz)\b",
+    r"^\s*(?:(?:please|hey)\s+|(?:can|could|would|will) you\s+(?:please\s+)?)*"
+    r"(?:(?:write|put)\b.{0,80}\bon (?:my |the |this )?(?:screen|display)\b|"
+    r"(?:point (?:to|at|out)|show me where|highlight|mark|circle|underline|"
+    r"draw (?:an? )?(?:arrow|circle|box|rectangle))\b)|"
+    r"^\s*(?:(?:lütfen|lutfen|bana)\s+)*"
+    r"(?:(?:[^.!?\n]{0,100}\s+)?(?:işaretle|isaretle|vurgula|daire içine al|daire icine al|"
+    r"ok çiz|ok ciz|okla göster|okla goster|altını çiz|altini ciz)"
+    r"(?:\s*(?:r misin|r mısın|r musun|r müsün|ır mısın|ir misin|ur musun|ür müsün|"
+    r"ar mısın|er misin|abilir misin|ebilir misin|yabilir misin))?[.!?\s]*$|"
+    r"(?=[^.!?\n]{0,100}\bekran(?:a|ıma|ima|da|ımda|imda)\b)"
+    r"(?:[^.!?\n]{0,100}\s+)?yaz(?:ar mısın|ar misin|abilir misin|abilir misin)?"
+    r"(?:\s+ekran(?:a|ıma|ima|da|ımda|imda))?[.!?\s]*$)",
     re.I,
 )
 
+GENERATED_VISUAL_RE = re.compile(
+    r"^\s*(?:(?:please|hey)\s+|(?:can|could|would|will) you\s+(?:please\s+)?)*"
+    r"(?:draw|plot|write|show)\s+(?:(?:an?|the|this|that)\s+)?"
+    r"(?:graph|plot|equation|formula|diagram|geometry)\b|"
+    r"^\s*(?:(?:lütfen|lutfen|bana|ekrana|ekranıma|ekranima)\s+)*"
+    r"(?:[^.!?\n]{0,80}\s+)?(?:grafik(?:i|ini)?|grafiğ(?:i|ini)|grafi(?:gi|gini)|"
+    r"denklem(?:i|ini)?|formül(?:ü|ünü)?|diagram(?:ı|ını)?|diyagram(?:ı|ını)?)\s+"
+    r"(?:çiz(?:er misin|ebilir misin)?|ciz(?:er misin|ebilir misin)?|"
+    r"yaz(?:ar mısın|abilir misin)?)[.!?\s]*$", re.I)
+
 SCREEN_REQUEST_RE = re.compile(
-    r"^(?=.*\b(?:ekran\w*|screen|display)\b)"
-    r"(?=.*\b(?:soru\w*|problem\w*|question\w*|çöz\w*|coz\w*|solve\w*|"
-    r"oku\w*|read\w*|anlat\w*|açıkla\w*|acikla\w*|gör\w*|gor\w*|"
-    r"incele\w*|bak\w*|göster\w*|goster\w*|(?:ne|neler)\s+var|"
-    r"what|whats|see|view|describe|explain|analy[sz]e)\b)|"
-    r"\b(?:what(?:'s|s| is)? (?:on|in) my screen|what do you see on my screen|"
-    r"read my screen|look at (?:my )?screen|describe (?:my |the )?screen|"
-    r"explain (?:this|the) (?:error|screen)|what am i looking at|"
-    r"read the screen|what is on the screen|what is on my display|"
-    r"what(?:'s| is) on this screen)\b|"
-    r"\b(?:ekranda ne var|ekranımda ne var|ekranimda ne var|"
+    r"\b(?:ekranımdaki|ekranimdaki|ekrandaki|ekranımdaki)\s+"
+    r"[^.!?\n]{1,60}\s+"
+    r"(?:çöz|coz|oku|anlat|açıkla|acikla|incele)(?:er misin|ebilir misin)?\b|"
+    r"^\s*(?:(?:please|hey|helpie)\s+|(?:can|could|would|will) you\s+(?:please\s+)?)*"
+    r"(?:what(?:'s|s| is| are| does| do you see| are you seeing)|explain|describe|read|view|"
+    r"look at|analy[sz]e|solve)\b.{0,100}\b(?:on|in|from) (?:my|the|this) (?:screen|display)\b|"
+    r"^\s*(?:(?:please|hey|helpie)\s+|(?:can|could|would|will) you\s+(?:please\s+)?)*"
+    r"(?:read|view|describe|look at|explain|analy[sz]e) (?:my|the|this) (?:screen|display)"
+    r"(?=\s*(?:[.!?]|$|now\b|for me\b))|"
+    r"\b(?:ekranda ne var|ekranımda ne var|ekranimda ne var|ekranımda neler var|ekranimda neler var|"
     r"ekranımda ne görüyorsun|ekranimda ne goruyorsun|"
     r"ekranda ne görüyorsun|ekranda ne goruyorsun|"
     r"ekranıma bak|ekranima bak|ekrana bak|ekranı oku|ekrani oku|"
     r"ekranı (?:anlat|incele)|ekrani (?:anlat|incele)|"
-    r"bu hatayı (?:açıkla|oku)|bu hatayi (?:acikla|oku))\b|"
-    r"\b(?:point (?:to|at|out)|show me where|highlight|mark|circle|underline|"
-    r"draw (?:an? )?(?:arrow|circle|box|rectangle)|"
-    r"işaretle|isaretle|vurgula|daire içine al|daire icine al|"
-    r"ok çiz|ok ciz|okla göster|okla goster|altını çiz|altini ciz)\b",
+    r"ekran(?:da|daki|ımda|ımda ki|ımdaki|imda|imdaki)\b.{0,80}\bne (?:demek|anlama geliyor))\b|"
+    + r"(?=[\s\S]*\b(?:screen|display|ekran\w*)\b)(?:" + VISUAL_REQUEST_RE.pattern + r")",
     re.I,
+)
+
+_NONCURRENT_SCREEN_RE = re.compile(
+    r"\b(?:yesterday|earlier|previously|previous|last (?:time|week|night)|used to|"
+    r"what was|what were|what did|i (?:said|asked|told)|you (?:said|asked)|"
+    r"don['’]?t|do not|never|not asking|no need|stop looking|"
+    r"dün|dun|önceden|oncesi|önceki|geçen|gecen|az önce|daha önce|dedim|demedim|söyledim|soyledim|"
+    r"istemiyorum|istemem|bakma|bakmayın)\b", re.I,
+)
+
+_SCREEN_TECHNICAL_TOPIC_RE = re.compile(
+    r"\b(?:resolution|refresh rate|screen time|display settings|screen settings|"
+    r"screen size|display size|screen brightness|display brightness|display driver)\b", re.I,
+)
+
+
+def current_screen_request(text: str) -> bool:
+    """Recognize a present, affirmative request to use the visible screen."""
+    text = text or ""
+    return bool(not _NONCURRENT_SCREEN_RE.search(text)
+                and not _SCREEN_TECHNICAL_TOPIC_RE.search(text) and (
+        SCREEN_REQUEST_RE.search(text) or (
+            GENERATED_VISUAL_RE.search(text)
+            and re.search(r"\b(?:on (?:my|the|this) (?:screen|display)|ekran(?:a|ıma|ima|da|ımda|imda))\b",
+                          text, re.I))))
+
+_CONTEXTUAL_VISUAL_TARGET = (
+    r"^(?=\s*(?:(?:please|hey)\s+|(?:can|could|would|will) you\s+(?:please\s+)?)*"
+    r"(?:highlight|mark|circle|underline|point (?:to|at|out)|show me where)\s+"
+    r"(?:(?:the|this|that|my|these|those|a|an)\s+)?"
+    r"(?:(?:red|blue|green|yellow|first|second|last|left|right|top|bottom|visible|"
+    r"selected|disabled|active)\s+){0,3}(?:button|icon|menu|checkbox|field|tab|link)s?\b)"
+    r"|^(?=\s*(?:(?:lütfen|lutfen|bana)\s+)*(?:(?:şu|bu|o|bir)\s+)?"
+    r"(?:(?:kırmızı|mavi|yeşil|sarı|ilk|son|sol|sağ|üst|alt)\s+){0,3}"
+    r"(?:buton\w*|düğme\w*|dugme\w*|simge\w*|menü\w*|menu\w*|sekme\w*|alanı\w*)"
+    r"\s+(?:işaretle|isaretle|vurgula|daire içine al|daire icine al|okla göster|okla goster|altını çiz|altini ciz))"
+)
+
+CONTEXTUAL_VISUAL_RE = re.compile(
+    r"^(?!.*\b(?:in (?:this|the) (?:sentence|text|paragraph)|bu cümlede|bu metinde)\b)"
+    r"(?:" + _CONTEXTUAL_VISUAL_TARGET + r")(?:"
+    + VISUAL_REQUEST_RE.pattern + r")", re.I,
 )
 
 SCREEN_SOLUTION_RE = re.compile(r"\b(?:çöz\w*|coz\w*|solve\w*)\b", re.I)
 COMPANION_PROBLEM_RE = re.compile(
-    r"^(?:please\s+)?(?:solve (?:this|the visible)(?: (?:question|problem|equation))?"
-    r"|(?:bu|şu) (?:soruyu|problemi|denklemi) (?:çöz|coz))[.!?\s]*$", re.I)
+    r"^(?:(?:please|lütfen|lutfen)\s+)?(?:solve (?:this|the visible|the)(?: (?:question|problem|equation))?"
+    r"|(?:(?:bu|şu|su) )?(?:soruyu|problemi|denklemi) (?:adım adım |adim adim )?"
+    r"(?:çöz|coz|anlat|açıkla|acikla)(?: ve anlat|er misin|ebilir misin)?)[.!?\s]*$", re.I)
 
 VISUAL_RESPONSE_MARKER = "[[HELPIE_VISUAL]]"
 GUIDE_START = re.compile(r"\b(?:guide me on (?:my|this) screen|walk me through (?:this|what I see)|where (?:do|should) I click|nereye tıklamalıyım|nereye tıklayayım|ekranda adım adım göster)\b", re.I)
 GUIDE_NEXT = re.compile(r"(?:yaptım[, ]+şimdi|sıradaki adım|done[, ]+(?:what(?:'s| is) next|now what)|next step)[?.! ]*", re.I)
 GUIDE_END = re.compile(r"(?:rehberliği bitir|bitir|end (?:the )?(?:guide|walkthrough)|stop guiding)[.! ]*", re.I)
+DESKTOP_TOUR = re.compile(r"(?:show me around my desktop|masaüstümü tanıt|masaustumu tanit)[?.! ]*", re.I)
+TOUR_DETAIL = re.compile(r"(?:tell me more about (?:it|that)|explain that|bunu biraz daha aç|onu anlat)[?.! ]*", re.I)
 VISUAL_SCHEMA_VERSION = 1
 GRAPH_TOKEN_RE = re.compile(
     r"(?P<space>\s+)|(?P<number>(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)|"
     r"(?P<name>[A-Za-z]+)|(?P<operator>[+\-*/^()])"
 )
+
+
+def selection_applies(text: str) -> bool:
+    """Use an active selection for a contextual or explicit screen request."""
+    text = text or ""
+    if _NONCURRENT_SCREEN_RE.search(text):
+        return False
+    contextual_question = re.search(
+        r"\b(?:what|why|how|explain|describe|slope|solve|ne|nedir|neden|nasıl|anlat\w*|açıkla\w*|çöz\w*|coz\w*)\b",
+        text, re.I)
+    deictic = scribble.refers_to_selection(text) or re.search(r"^\s*bu\s+(?:ne|nedir|neden|nasıl)\b", text, re.I)
+    return bool((deictic and contextual_question) or current_screen_request(text)
+                or COMPANION_PROBLEM_RE.fullmatch((text or "").strip())
+                or CONTEXTUAL_VISUAL_RE.search(text or "")
+                )
 GRAPH_FUNCTIONS = {
     "sin": math.sin, "cos": math.cos, "tan": math.tan,
     "sqrt": math.sqrt, "abs": abs, "ln": math.log, "log": math.log10,
@@ -261,12 +360,11 @@ def _eval_graph_expression(node: tuple, x: float) -> float:
     raise ValueError("Graph expression contains an unsupported operation")
 
 
-def _sample_graph(source: str) -> list[list[list[float]]]:
+def _sample_graph(source: str, *, with_bounds=False):
     """Return a bounded list of normalized polyline segments, or reject the graph."""
     tree = _GraphExpressionParser(source).parse()
-    samples: list[tuple[float, float] | None] = []
-    for index in range(65):
-        x = -5.0 + 10.0 * index / 64
+
+    def value_at(x):
         try:
             y = _eval_graph_expression(tree, x)
             if isinstance(y, bool) or not isinstance(y, (int, float)):
@@ -276,10 +374,15 @@ def _sample_graph(source: str) -> list[list[list[float]]]:
             y = float(y)
             if not math.isfinite(y):
                 raise ValueError("Graph result is not finite")
+            return y
         except (ArithmeticError, OverflowError, TypeError, ValueError):
-            samples.append(None)
-            continue
-        samples.append((x, y))
+            return None
+
+    samples: list[tuple[float, float] | None] = []
+    for index in range(65):
+        x = -5.0 + 10.0 * index / 64
+        y = value_at(x)
+        samples.append((x, y) if y is not None else None)
     values = [sample[1] for sample in samples if sample is not None]
     if len(values) < 2:
         raise ValueError("Graph expression has too few finite points")
@@ -298,7 +401,20 @@ def _sample_graph(source: str) -> list[list[list[float]]]:
     current: list[list[float]] = []
     previous_y: float | None = None
     for index, sample in enumerate(samples):
-        if sample is None or (previous_y is not None and abs(sample[1] - previous_y) > threshold):
+        discontinuity = False
+        if sample is not None and previous_y is not None:
+            # A pole can have similar values on either side, especially for
+            # even powers. Probe the interval before connecting its endpoints.
+            midpoint = (samples[index - 1][0] + sample[0]) / 2
+            middle_y = value_at(midpoint)
+            if middle_y is None:
+                discontinuity = True
+            else:
+                linear_y = (previous_y + sample[1]) / 2
+                scale = max(abs(previous_y), abs(sample[1]), abs(middle_y))
+                discontinuity = (abs(sample[1] - previous_y) > threshold
+                                 or abs(middle_y - linear_y) > max(span * .02, scale * .35))
+        if sample is None or discontinuity:
             if len(current) >= 2:
                 segments.append(current)
             current = []
@@ -311,7 +427,7 @@ def _sample_graph(source: str) -> list[list[list[float]]]:
         segments.append(current)
     if not segments:
         raise ValueError("Graph expression could not be plotted")
-    return segments
+    return (segments, [low, high]) if with_bounds else segments
 
 
 def _parse_geometry(item: dict) -> tuple[list[dict], list[dict]] | None:
@@ -397,6 +513,40 @@ def _parse_geometry(item: dict) -> tuple[list[dict], list[dict]] | None:
     return objects, constraints
 
 
+def _visual_answer_ambiguous(text: str) -> bool:
+    """Recognize an explicit request to disambiguate a visual target."""
+    return bool(re.search(
+        r"\b(?:which (?:one|equation|question|target) (?:do you mean|should I|would you like)|"
+        r"(?:cannot|can['’]?t|couldn['’]?t) (?:tell|determine|identify) which|"
+        r"(?:multiple|two|several) (?:identical|matching|possible|plausible) "
+        r"(?:targets|equations|questions|items)|"
+        r"hangisini (?:kastediyorsun|istiyorsun)|hangi (?:denklem|soru|hedef) "
+        r"(?:olduğunu|istiyorsun))\b", text or "", re.I))
+
+
+def _numeric_screen_answer(text: str) -> bool:
+    text = text or ""
+    if re.search(r"\d|\b[a-z]\s+(?:equals|is equal to)\s+\w+", text, re.I):
+        return True
+    # Recognize number phrases from their units, tens and scale words.
+    # Compound and arbitrarily large scale phrases share this grammar.
+    number_word = re.compile(
+        r"^(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+        r"(?:thir|four|fif|six|seven|eigh|nine)teen|"
+        r"(?:twen|thir|for|fif|six|seven|eigh|nine)ty|hundred|thousand|"
+        r"pi|tau|infinity|half|quarter|"
+        r"[a-z]+illion|sıfır|sifir|bir|iki|üç|uc|dört|dort|beş|bes|altı|alti|"
+        r"yedi|sekiz|dokuz|on|yirmi|otuz|kırk|kirk|elli|altmış|altmis|yetmiş|yetmis|"
+        r"seksen|doksan|yüz|yuz|bin|milyon|milyar|trilyon)\b", re.I)
+    match = re.search(
+        r"\b(?:(?:answer|result|solution)\s+(?:is|equals)|(?:cevap|sonuç|sonuc)"
+        r"(?:\s+(?:is|equals))?)\s*[:=]?\s*(?:(?:minus|negative|plus|eksi)\s+)?([^\W\d_]+)",
+        text, re.I)
+    if match and match.group(1).lower() == "on" and re.search(r"\b(?:answer|result|solution)\b", match.group(), re.I):
+        return False
+    return bool(match and number_word.match(match.group(1)))
+
+
 def _parse_visual_response(reply: str) -> tuple[str, list[dict]]:
     """Separate a model's optional visual proposal and accept only bounded shapes."""
     text, marker, raw = (reply or "").partition(VISUAL_RESPONSE_MARKER)
@@ -410,10 +560,14 @@ def _parse_visual_response(reply: str) -> tuple[str, list[dict]]:
     except (TypeError, ValueError):
         return spoken, []
     if (not isinstance(payload, dict)
-            or set(payload) != {"version", "items"}
+            or set(payload) - {"version", "items", "ambiguous"}
+            or not {"version", "items"} <= set(payload)
             or isinstance(payload.get("version"), bool)
             or not isinstance(payload.get("version"), int)
             or payload.get("version") != VISUAL_SCHEMA_VERSION):
+        return spoken, []
+    if ("ambiguous" in payload and type(payload["ambiguous"]) is not bool
+            or payload.get("ambiguous") or _visual_answer_ambiguous(spoken)):
         return spoken, []
     items = payload.get("items")
     if not isinstance(items, list) or not 1 <= len(items) <= 3:
@@ -472,11 +626,12 @@ def _parse_visual_response(reply: str) -> tuple[str, list[dict]]:
                 continue
             expression = expression.strip()
             try:
-                segments = _sample_graph(expression)
+                segments, bounds = _sample_graph(expression, with_bounds=True)
             except (ArithmeticError, OverflowError, ValueError):
                 continue
             parsed["expression"] = expression[:96]
             parsed["segments"] = segments
+            parsed["y_range"] = bounds
         elif kind == "geometry":
             geometry = _parse_geometry(item)
             if geometry is None:
@@ -506,6 +661,9 @@ def _parse_visual_response(reply: str) -> tuple[str, list[dict]]:
             continue
         if kind in {"arrow", "underline"} and (parsed["x1"] == parsed["x2"]
                                 and parsed["y1"] == parsed["y2"]):
+            continue
+        if kind == "underline" and (abs(parsed["y1"] - parsed["y2"]) > .015
+                                     or abs(parsed["x1"] - parsed["x2"]) < .01):
             continue
         if kind == "callout":
             if parsed["number"] in callout_numbers:
@@ -673,6 +831,10 @@ class Brain:
         self._model_proposal: Optional[tuple[action_policy.ProposedAction, float]] = None
         self._model_proposal_lock = threading.Lock()
         self._model_proposal_generation = 0
+        self._model_proposal_chat = None
+        self._model_proposal_connection = None
+        self._browser_results = None
+        self._browser_search_id = 0
         self._in_plan = False
         self._screen_capture_allowed = contextvars.ContextVar(
             "helpie_screen_capture_allowed", default=True,
@@ -681,11 +843,17 @@ class Brain:
             "helpie_screen_capture_source", default="chat",
         )
         self._guide = None
+        self.dictation = Dictation()
         self._guide_lock = threading.RLock()
         self._explicit_screen_request = contextvars.ContextVar(
             "helpie_explicit_screen_request", default=False,
         )
+        self._screen_selection = contextvars.ContextVar("helpie_screen_selection", default=None)
         self._turn_cancel = contextvars.ContextVar("helpie_turn_cancel", default=None)
+        self._focus_lock = threading.Lock()
+        self._focus_generation = 0
+        self._focus_pending = None
+        self._focus_turn = contextvars.ContextVar("helpie_focus_turn", default=None)
 
     def refresh(self, cfg: dict) -> None:
         self.cfg = cfg
@@ -822,33 +990,132 @@ class Brain:
         return "Please request one action at a time. Multi-step execution is unavailable until each action can be reviewed."
 
     # ------------------------------------------------------------------ #
+    def clear_focus_question(self):
+        with self._focus_lock:
+            self._focus_generation += 1
+            self._focus_pending = None
+
+    def _resolve_focus(self, pending, index, source, allowed, cancel_event, generation):
+        if (not allowed or source != pending["source"] or time.monotonic() > pending["expires"]
+                or (cancel_event and cancel_event.is_set())
+                or not self.cfg.get("screen_context_consent")
+                or (source == "companion" and not self.cfg.get("companion_live_view_consent"))):
+            return "The selection expired or screen access is off. Please ask again."
+        if not 1 <= index <= len(pending["candidates"]):
+            return "That question number is unavailable. Please select the area again."
+        window, display, viewport = pending["window"], pending["display"], pending["viewport"]
+        if (source == "companion" and (
+                not actions.selected_region_is_owned(window, pending["selection"]["region"])
+                or actions.selected_window_primary_display(window) != display
+                or viewport_guard.stamp(window) != viewport
+                or not 0 <= int(time.time() * 1000) - pending["frame_info"]["captured_at_ms"]
+                <= screen_grounding.MAX_TURN_AGE_MS)):
+            return "The selected area changed. Please select it again."
+        selected = pending["candidates"][index - 1]
+        geometry = geometry_steps.solve_lesson(selected["text"])
+        lesson = geometry[0] if geometry else math_teaching.solve_focused([selected["text"]], True)
+        if not lesson:
+            return "I could not verify that expression. Please type the complete expression."
+        lesson = teaching_profile.present(lesson, self.cfg.get("teaching_v1"))
+        # Never retain a frame between turns. A mark requires the original
+        # window, display and viewport to still agree with the verified frame.
+        if (generation != self._focus_generation or (cancel_event and cancel_event.is_set())
+                or not self.cfg.get("screen_context_consent")
+                or (source == "companion" and not self.cfg.get("companion_live_view_consent"))):
+            return "Screen request cancelled."
+        items = []
+        if (source == "companion" and actions.selected_region_is_owned(window, pending["selection"]["region"])
+                and actions.selected_window_primary_display(window) == display
+                and viewport_guard.stamp(window) == viewport
+                and 0 <= int(time.time() * 1000) - pending["frame_info"]["captured_at_ms"]
+                <= screen_grounding.MAX_TURN_AGE_MS
+                and not (cancel_event and cancel_event.is_set())
+                and self.cfg.get("screen_context_consent") and self.cfg.get("companion_live_view_consent")):
+            stamps = (screen_grounding.projection_stamp(display, viewport),
+                      screen_grounding.projection_stamp(actions.selected_window_primary_display(window),
+                                                        viewport_guard.stamp(window)))
+            items = scribble.map_items([self._focus_underline(selected["box"])],
+                                       dict(pending["selection"], projection_stamps=stamps))
+        if source == "companion" and not items:
+            return "The selected area changed. Please select it again."
+        # Window and viewport checks can block. Serialize the final generation
+        # check and both publications with cancellation and new-turn updates.
+        with self._focus_lock:
+            if (generation != self._focus_generation or (cancel_event and cancel_event.is_set())
+                    or not self.cfg.get("screen_context_consent")
+                    or (source == "companion" and not self.cfg.get("companion_live_view_consent"))):
+                return "Screen request cancelled."
+            if items:
+                self.on_event({"type": "visual_annotations", "_viewport": viewport,
+                               "_frame_info": pending["frame_info"],
+                               "_selection": pending["selection"], "_cancel_event": cancel_event,
+                               "items": items, "duration_ms": 12000})
+            self.on_event({"type": "math_lesson", "lesson": lesson})
+        audit.log("Selected a screen question", source="screen")
+        return math_teaching.lesson_text(lesson)
+
+    @staticmethod
+    def _focus_underline(box):
+        left, _, right, bottom = box
+        return {"kind": "underline", "x1": left, "y1": bottom, "x2": right, "y2": bottom}
+
     def handle(self, text: str, allow_screen_capture: bool = True,
-               source: str = "chat", cancel_event: Optional[threading.Event] = None) -> str:
+               source: str = "chat", cancel_event: Optional[threading.Event] = None,
+               selection=None, lesson_context=None, thread=None) -> str:
+        with self._focus_lock:
+            self._focus_generation += 1
+            generation = self._focus_generation
+            pending, self._focus_pending = self._focus_pending, None
+        if selection and selection.get("status") != "selected":
+            return "I could not verify one closed selection. Hold Ctrl+Alt+Space and trace around one target, then ask again."
+        choice = focus_question.choice_number(text)
+        if pending and choice and not selection:
+            return self._resolve_focus(pending, choice, source, allow_screen_capture, cancel_event, generation)
+        focus_token = self._focus_turn.set(generation)
+        selection_token = self._screen_selection.set(selection if source == "companion" else None)
         token = self._screen_capture_allowed.set(bool(allow_screen_capture))
         cancel_token = self._turn_cancel.set(cancel_event if cancel_event is not None else self._turn_cancel.get())
         source_token = self._screen_capture_source.set(source)
         explicit_token = self._explicit_screen_request.set(
-            bool(SCREEN_REQUEST_RE.search(text) or VISUAL_REQUEST_RE.search(text)
-                 or (source == "companion" and COMPANION_PROBLEM_RE.fullmatch(text.strip()))))
+            bool(not _NONCURRENT_SCREEN_RE.search(text) and (
+                 (selection and source == "companion") or current_screen_request(text)
+                 or (source == "companion" and (CONTEXTUAL_VISUAL_RE.search(text)
+                                                 or COMPANION_PROBLEM_RE.fullmatch(text.strip()))))))
         try:
             if source == "companion":
                 guided = self._guide_request(text.strip())
                 if guided is not None:
                     return guided
-            return self._handle(text)
+            with self.llm.using_thread(thread) if thread else nullcontext():
+                if lesson_context:
+                    # Revisit requests use selected text without desktop actions.
+                    if self.llm.available:
+                        reply = self.llm.chat(text, lesson_context=lesson_context)
+                        if reply:
+                            cleaned, _ = self._extract_action(reply)
+                            if cleaned:
+                                return cleaned
+                    return lesson_context[0]["text"]
+                return self._handle(text)
         finally:
+            self._focus_turn.reset(focus_token)
+            self._screen_selection.reset(selection_token)
             self._turn_cancel.reset(cancel_token)
             self._explicit_screen_request.reset(explicit_token)
             self._screen_capture_source.reset(source_token)
             self._screen_capture_allowed.reset(token)
 
     def cancel_model_proposal(self) -> None:
+        self.clear_focus_question()
         with self._guide_lock:
             self._guide = None
         with self._model_proposal_lock:
             had_proposal = self._model_proposal is not None
             self._model_proposal = None
+            self._model_proposal_chat = None
+            self._model_proposal_connection = None
             self._model_proposal_generation += 1
+            self._browser_results = None
         if had_proposal:
             audit.log("Pending action cancelled", source="action")
 
@@ -865,7 +1132,7 @@ class Brain:
                 self._guide = None
                 self.on_event({"type": "visual_annotations", "items": [], "duration_ms": 0})
                 return "Walkthrough ended."
-            if GUIDE_START.search(text):
+            if GUIDE_START.search(text) or DESKTOP_TOUR.fullmatch(text):
                 if not (self._screen_capture_allowed.get() and self.cfg.get("screen_context_consent")
                         and self.cfg.get("companion_live_view_consent")):
                     self._guide = None
@@ -875,7 +1142,8 @@ class Brain:
                 if not window:
                     self._guide = None
                     return "Bring the window you want help with to the front and ask again."
-            elif current and GUIDE_NEXT.fullmatch(text):
+            elif current and (GUIDE_NEXT.fullmatch(text) or
+                              (DESKTOP_TOUR.fullmatch(current[0]) and TOUR_DETAIL.fullmatch(text))):
                 goal, previous, _, window = current
             else:
                 return None
@@ -890,9 +1158,20 @@ class Brain:
                       "Use this new frame. Explain only the next visible step and point to its target. "
                       "If the expected window or target is missing, ask the user to show it. "
                       "If the goal is complete, say so.")
+            if DESKTOP_TOUR.fullmatch(goal):
+                prompt = ("Explain this desktop using one concrete visible detail. Use a natural comparison "
+                          "only if supported by the image. Highlight that object or a clearly related group "
+                          "with one translucent rectangle. Use only labels you can actually read. "
+                          "If the wallpaper is hidden, choose something visible instead.")
+                if previous:
+                    prompt += (f"\nPrevious explanation: {previous}\nFollow-up: {text}\n"
+                               "Build on the same subject with one new illustrated detail. "
+                               "Distinguish your explanation from what is actually visible.")
             answer = self._describe_screen(prompt, guide_turn=turn)
         finally:
             self._explicit_screen_request.reset(token)
+        if self._turn_cancel.get() and self._turn_cancel.get().is_set():
+            return "Screen request cancelled."
         with self._guide_lock:
             if self._guide is not turn:
                 return "Walkthrough cancelled."
@@ -907,16 +1186,32 @@ class Brain:
         with self._model_proposal_lock:
             proposal_generation = self._model_proposal_generation
         raw = (text or "").strip()
+        source = self._screen_capture_source.get()
+        if ((source in {"chat", "companion"} and EXPLICIT_REVISION.fullmatch(raw))
+                or (source == "companion" and REVISION.fullmatch(raw)
+                    and self.dictation.has_active_field())):
+            return self.dictation.revise(raw, self.llm, self._turn_cancel.get())
         if not raw:
             return "I didn't hear anything. Try again?"
         t = _norm(raw)
         alt = re.sub(r"\s+", " ", FILLERS.sub(" ", t)).strip()
 
+        if self._screen_capture_source.get() == "companion" and re.fullmatch(
+                r"(?:open (?:the |my )?notebook|(?:not defterini|not defteri) aç)[.!?]*", t):
+            import shell
+            opened = shell.request("desk-notes")
+            audit.log("Opened desktop notebook", ok=opened, source="desktop")
+            return "Your notebook is open." if opened else "I could not open the notebook window."
+
         with self._model_proposal_lock:
             pending_proposal = self._model_proposal
+            proposal_chat = self._model_proposal_chat
+            proposal_connection = self._model_proposal_connection
             if pending_proposal and (time.monotonic() >= pending_proposal[1]
                                      or action_policy.confirmation(t) is not None):
                 self._model_proposal = None
+                self._model_proposal_chat = None
+                self._model_proposal_connection = None
         if pending_proposal:
             proposal, deadline = pending_proposal
             if time.monotonic() >= deadline:
@@ -927,6 +1222,11 @@ class Brain:
                 audit.log("Pending action cancelled", source="action")
                 return "Okay, cancelled."
             if decision == "yes":
+                if proposal_chat is not None and proposal_chat != getattr(
+                        getattr(getattr(self, "_app", None), "history", None), "current", None):
+                    return "That action belongs to another chat. Please request it again."
+                if proposal_connection is not None and not self._connected_source_current(proposal_connection):
+                    return "That connection changed. Search again before opening a result."
                 audit.log("Pending action approved", source="action")
                 cancel_event = self._turn_cancel.get()
                 with self._model_proposal_lock:
@@ -934,6 +1234,17 @@ class Brain:
                 if cancelled or (cancel_event and cancel_event.is_set()):
                     audit.log("Approved action cancelled before execution", source="action")
                     return "The action request was cancelled."
+                if proposal_connection is not None:
+                    # Keep connection changes serialized with the browser launch.
+                    with PLUGIN_STATE_LOCK, self._model_proposal_lock:
+                        if (proposal_generation != self._model_proposal_generation
+                                or (cancel_event and cancel_event.is_set())):
+                            return "The action request was cancelled."
+                        if proposal_chat != getattr(getattr(getattr(self, "_app", None), "history", None), "current", None):
+                            return "That action belongs to another chat. Please request it again."
+                        if not self._connected_source_current(proposal_connection):
+                            return "That connection changed. Search again before opening a result."
+                        return self._dispatch(proposal.name, proposal.args, confirmed=True)
                 if proposal.risk in {"destructive", "device_control", "external_communication", "sensitive_local_data", "application_close"}:
                     return self._dispatch(proposal.name, proposal.args, confirmed=True)
                 return self._dispatch(proposal.name, proposal.args)
@@ -947,6 +1258,10 @@ class Brain:
                 return "Okay, cancelled."
             self.pending = pending
             return "I need a yes or a no to continue."
+
+        browser_reply = self._connected_browser_request(raw, proposal_generation)
+        if browser_reply is not None:
+            return browser_reply
 
         # Never let a file-removal request fall through to the model and sound
         # like it succeeded while the action-bound recycle flow is unavailable.
@@ -1053,7 +1368,8 @@ class Brain:
                     r"\b(?:vurguları|işaretleri|işaretlemeleri) temizle\b", t)):
             self.on_event({"type": "visual_annotations", "items": [], "duration_ms": 0})
             return "I cleared the screen highlights."
-        if self._explicit_screen_request.get() or SCREEN_REQUEST_RE.search(t):
+        if (self._explicit_screen_request.get() or current_screen_request(t)
+                or (not _NONCURRENT_SCREEN_RE.search(t) and CONTEXTUAL_VISUAL_RE.search(t))):
             return self._describe_screen(raw)
 
         # document summaries
@@ -1229,7 +1545,7 @@ class Brain:
             return f"Proposed action: {proposal.preview}. Say yes to confirm or no to cancel."
 
         # notes
-        match = re.search(r"(?:take a note|make a note|note that|add a note|not al)[:\s]+(.+)$", t)
+        match = re.search(r"(?:take a note|make a note|note that|add a note|not al)[:\s]+(.+)$", raw, re.I)
         if match:
             return actions.add_note(match.group(1).strip())
         if re.search(r"\b(read|show|list)\b.*\bnotes\b|\bnotlarımı (oku|göster)\b", t):
@@ -1303,7 +1619,7 @@ class Brain:
 
         match = re.search(r"^(?:type|write|yaz)[:\s]+(.+)$", t)
         if match:
-            return "Typing into other applications is unavailable until the target window can be reviewed and confirmed."
+            return "Direct chat typing is unavailable. Use Commands → Review open windows to confirm an exact empty field."
 
         # files
         match = re.search(r"(?:open|find|aç)\s+(?:the\s+)?(?:file\s+)?(.+?)\s*(?:file|dosyasını|dosyayı)?$", t)
@@ -1427,6 +1743,10 @@ class Brain:
         cancel_event = self._turn_cancel.get()
         if cancel_event and cancel_event.is_set():
             return "Screen request cancelled."
+        source = self._screen_capture_source.get()
+        selection = self._screen_selection.get()
+        if source != "companion" and (VISUAL_REQUEST_RE.search(prompt or "") or GENERATED_VISUAL_RE.search(prompt or "")):
+            return "To write or mark something on your screen, open the companion with Ctrl+H and ask there."
         if not self._screen_capture_allowed.get():
             return "Screen reading is unavailable for this request. Open Helpie chat to choose a screen capture."
         if not self.cfg.get("screen_context_consent", False):
@@ -1443,19 +1763,48 @@ class Brain:
             return ("Screen reading needs a configured AI provider in Settings "
                     "(Ctrl+H -> Settings -> AI Providers).")
         self.on_event({"type": "state", "value": "capturing"})
-        source = self._screen_capture_source.get()
+        annotate = source == "companion" and bool(
+            guide_turn is not None or selection or VISUAL_REQUEST_RE.search(prompt or "")
+            or GENERATED_VISUAL_RE.search(prompt or "")
+            or SCREEN_SOLUTION_RE.search(prompt or "")
+        )
+        def target_window():
+            if selection:
+                window = tuple(selection.get("window") or ())
+                return window if actions.selected_region_is_owned(window, selection.get("region")) else None
+            return actions.foreground_window_identity()
+
+        def target_display():
+            if selection:
+                return actions.selected_window_primary_display(tuple(selection.get("window") or ()))
+            return actions.foreground_primary_display()
+
         if source == "companion":
-            solution_window = (actions.foreground_window_identity() if guide_turn is None
-                               and SCREEN_SOLUTION_RE.search(prompt or "") else None)
+            annotation_window = target_window() if annotate or selection else None
+            annotation_display = target_display() if annotate or selection else None
+            viewport = (selection.get("frame_info", {}).get("viewport") if selection else
+                        viewport_guard.stamp(
+                            annotation_window, begin=True,
+                            authorized=lambda: (self.cfg.get("screen_context_consent")
+                                                and self.cfg.get("companion_live_view_consent")
+                                                and not (cancel_event and cancel_event.is_set())))
+                        if annotate else None)
+            if annotate and not viewport:
+                return "I could not verify the viewport. Please select the area again."
+            if selection and (not annotation_window or tuple(selection.get("window") or ()) != annotation_window):
+                return "The selected window changed. Please select the area again."
             if not self._explicit_screen_request.get():
                 return 'Ask directly, for example: “What is on my screen?” I only send a frame after that request.'
             try:
                 import shell
-                capture = shell.capture_latest_frame(timeout=3.0, fresh=guide_turn is not None)
-                if capture:
-                    session = shell.live_capture_status(timeout=1.0)
-                    if not session or not session.get("active") or not session.get("companion_active"):
-                        capture = None
+                session = shell.live_capture_status(timeout=1.0)
+                capture = None
+                if session and session.get("companion_active") and not (cancel_event and cancel_event.is_set()):
+                    if selection:
+                        if selection.get("valid", lambda: False)():
+                            capture = selection["crop"], selection["frame_info"]
+                    else:
+                        capture = shell.capture_primary_once(timeout=5.0)
             except Exception:
                 capture = None
             if capture:
@@ -1465,14 +1814,21 @@ class Brain:
                     captured_at = dt.datetime.fromtimestamp(
                         captured_ms / 1000, tz=dt.timezone.utc,
                     ).astimezone().isoformat(timespec="seconds")
+                    if (not annotate and not selection and not 0 <= int(time.time() * 1000) - captured_ms
+                            <= screen_grounding.MAX_FRAME_AGE_MS):
+                        capture = None
                 except (TypeError, ValueError, OSError, OverflowError):
                     captured_at = "unknown"
+                    if not annotate and not selection:
+                        capture = None
                 metadata = {
+                    **metadata,
                     "captured_at": captured_at,
                     "target": metadata.get("target") or "Primary display",
                     "active_window": "not available",
                 }
-                capture = image, metadata
+                if capture:
+                    capture = image, metadata
         else:
             capture = actions.capture_screen_context()
         if (cancel_event and cancel_event.is_set()) or not self.cfg.get("screen_context_consent", False):
@@ -1486,6 +1842,28 @@ class Brain:
                         "the companion is open, and Windows allows screen capture, then try again.")
             return "I could not capture the screen."
         image, metadata = capture
+        selected_image = None
+        if selection:
+            selected_image = image
+            if (not selected_image or not selection.get("valid", lambda: False)()
+                    or not annotation_window
+                    or target_window() != annotation_window
+                    or target_display() != annotation_display):
+                return "I could not verify the selected area on the active primary display. Please select it again."
+        frame_info = None
+        if selection:
+            frame_info = selection["frame_info"]
+        elif annotate:
+            frame_info = screen_grounding.frame_info(
+                image, metadata, annotation_window, annotation_display)
+            if (not frame_info or target_window() != annotation_window
+                    or target_display() != annotation_display
+                    or (guide_turn is not None and annotation_window != guide_turn[3])):
+                return "I could not verify the target window and fresh screen frame. Please ask again."
+        if selection and (target_window() != annotation_window or target_display() != annotation_display):
+            return "The selected window changed. Please select the area again."
+        if annotate and not viewport_guard.matches(annotation_window, viewport):
+            return "The screen or target changed while I was answering. Please ask again."
         self.on_event({"type": "state", "value": "thinking"})
         capture_context = (
             f"Capture time: {metadata['captured_at']}. Target: {metadata['target']}. "
@@ -1500,18 +1878,59 @@ class Brain:
             remote = urlparse(endpoint).hostname not in {"localhost", "127.0.0.1", "::1"}
         if guide_turn and actions.foreground_window_identity() != guide_turn[3]:
             return "Return to the walkthrough window and ask for the next step."
+        if ((cancel_event and cancel_event.is_set()) or not self.cfg.get("screen_context_consent")
+                or (source == "companion" and not self.cfg.get("companion_live_view_consent"))):
+            return "Screen request cancelled."
+        if source == "companion":
+            try:
+                session = shell.live_capture_status(timeout=1.0)
+            except Exception:
+                session = None
+            if not session or not session.get("companion_active"):
+                return "Screen request cancelled."
+            if (annotate or selection) and (target_window() != annotation_window
+                                            or target_display() != annotation_display):
+                return "The screen or target changed while I was answering. Please ask again."
+        if ((cancel_event and cancel_event.is_set()) or not self.cfg.get("screen_context_consent")
+                or (source == "companion" and not self.cfg.get("companion_live_view_consent"))):
+            return "Screen request cancelled."
+        if selection and not selection.get("valid", lambda: False)():
+            return "The selected area expired or changed. Please select it again."
         self.on_event({"type": "screen_frame_transfer", "active": True, "remote": remote})
         answer = None
-        annotate = source == "companion" and bool(
-            VISUAL_REQUEST_RE.search(prompt or "") or SCREEN_SOLUTION_RE.search(prompt or "")
-            or re.search(r"\b(?:explain|walk me through|anlat\w*|açıkla\w*|acikla\w*)", prompt or "", re.I)
-        )
+        focused_math = bool(selection and (SCREEN_SOLUTION_RE.search(prompt or "")
+                            or re.search(r"\b(?:equation|expression|denklem\w*)\b", prompt or "", re.I)))
         try:
+            if ((cancel_event and cancel_event.is_set()) or not self.cfg.get("screen_context_consent")
+                    or (source == "companion" and not self.cfg.get("companion_live_view_consent"))):
+                return "Screen request cancelled."
+            if selection and (not selection.get("valid", lambda: False)()
+                              or target_window() != annotation_window or target_display() != annotation_display):
+                return "The selected area changed. Please select it again."
+            if focused_math and self._focus_turn.get() != self._focus_generation:
+                return "Screen request cancelled."
+            if annotate and viewport_guard.stamp(annotation_window) != viewport:
+                return "The screen or target changed while I was answering. Please ask again."
+            math_request = bool(SCREEN_SOLUTION_RE.search(prompt or ""))
+            transcription_instruction = (
+                "\nIf exactly one requested mathematical expression or equation is clearly legible, "
+                "include its complete original transcription on a separate line as "
+                "[[HELPIE_MATH]] followed immediately by the expression. "
+                "Omit this line for ambiguity, non-math problems, or incomplete expressions."
+                if math_request else "")
             answer = self.llm.vision(
-                capture_context + (prompt or "What is on my screen right now?"), image,
-                annotate=annotate,
+                capture_context + ("The image contains only the user's selected area. "
+                                   "If it contains multiple plausible targets, ask which one the user means. "
+                                   if selection and not focused_math else "")
+                + (focus_question.INSTRUCTION if focused_math else
+                   (prompt or "What is on my screen right now?") + transcription_instruction),
+                selected_image or image, annotate=annotate and not focused_math,
             )
+        except VisionRequestError as exc:
+            return str(exc)
         finally:
+            if focused_math:
+                capture = image = selected_image = None
             self.on_event({"type": "screen_frame_transfer", "active": False, "remote": False})
             if source == "companion":
                 audit.log(
@@ -1519,31 +1938,156 @@ class Brain:
                     + ("a remote AI provider" if remote else "a local AI provider"),
                     metadata["target"], ok=bool(answer), source="screen",
                 )
-        if cancel_event and cancel_event.is_set():
+        if ((cancel_event and cancel_event.is_set()) or not self.cfg.get("screen_context_consent")
+                or (source == "companion" and not self.cfg.get("companion_live_view_consent"))):
             return "Screen request cancelled."
+        if selection:
+            if (target_window() != annotation_window
+                    or target_display() != annotation_display):
+                return "The selected area changed while I was answering. Please select it again."
         if not answer:
             return ("I could not read the screen with this model. Check that the selected model "
                     "supports images and that the provider is reachable.")
+        geometry_lesson = None
+        if focused_math:
+            if (not selection.get("valid", lambda: False)()
+                    or viewport_guard.stamp(annotation_window) != viewport
+                    or self._focus_turn.get() != self._focus_generation):
+                return "The selected area changed. Please select it again."
+            candidates = focus_question.read_candidates(answer)
+            if not candidates:
+                return "I could not read one complete expression reliably. Please type it or select the area again."
+            if len(candidates) > 1:
+                with self._focus_lock:
+                    if (self._focus_turn.get() != self._focus_generation
+                            or (cancel_event and cancel_event.is_set())
+                            or not self.cfg.get("screen_context_consent")
+                            or not self.cfg.get("companion_live_view_consent")
+                            or not selection.get("valid", lambda: False)()):
+                        return "Screen request cancelled."
+                    self._focus_pending = {
+                        "candidates": candidates, "source": source, "expires": time.monotonic() + 30,
+                        "window": annotation_window, "display": annotation_display, "viewport": viewport,
+                        "frame_info": {k: v for k, v in frame_info.items() if k != "viewport"},
+                        "selection": {k: selection[k] for k in ("window", "region", "bounds")},
+                    }
+                return focus_question.choices_text(candidates)
+            expression = focus_question.choose([item["text"] for item in candidates], True)
+            geometry = geometry_steps.solve_lesson(expression)
+            geometry_lesson = geometry[0] if geometry else None
+            if not geometry_lesson and not math_teaching.solve_focused([expression], True):
+                return "I could not verify the complete expression. Please type it or select the area again."
+            underline = self._focus_underline(candidates[0]["box"])
+            answer = (("Verified triangle." if geometry_lesson else "[[HELPIE_MATH]]" + expression)
+                      + "\n" + VISUAL_RESPONSE_MARKER
+                      + json.dumps({"version": 1, "items": [underline]}))
+            math_request = True
+        had_transcription = math_request and "[[HELPIE_MATH]]" in answer
+        answer, lesson = math_teaching.screen_transcription(answer) if math_request else (answer, None)
+        if geometry_lesson:
+            lesson = geometry_lesson
+        unverified = had_transcription and not lesson
+        missing_math = math_request and not had_transcription and not lesson
         if annotate:
             answer, items = _parse_visual_response(answer)
-            _align_equation_underline(image, items)
-            if items:
-                try:
-                    import shell
-                    session = shell.live_capture_status(timeout=0.5)
-                except Exception:
-                    session = None
-                if session and session.get("active") and session.get("companion_active"):
-                    with self._guide_lock:
-                        if guide_turn is None or (self._guide is guide_turn and
-                                                  actions.foreground_window_identity() == guide_turn[3]):
-                            self.on_event({"type": "visual_annotations", "_local_anchor": scroll_anchor.make_anchor(image, items),
-                                           "items": items[:1] if guide_turn else items,
-                                           "duration_ms": 12000})
-                            if (guide_turn is None and solution_window and
-                                    solution_window == actions.foreground_window_identity() and
-                                    not (cancel_event and cancel_event.is_set())):
-                                self._guide = (prompt[:500], answer[:600], time.monotonic()+180, solution_window)
+            if _visual_answer_ambiguous(answer):
+                return answer
+            if missing_math and (_numeric_screen_answer(answer) or any(
+                    item.get("kind") == "equation" for item in items)):
+                answer += " This answer could not be verified locally."
+                items = [item for item in items if item.get("kind") in {"underline", "pin", "callout"}]
+                for item in items:
+                    item.pop("explanation", None)
+            if unverified:
+                answer = ("I could not verify the complete equation locally. "
+                          "Please provide one legible arithmetic expression or linear or quadratic equation.")
+                items = [item for item in items if item.get("kind") in {"underline", "pin", "callout"}]
+                for item in items:
+                    item.pop("explanation", None)
+            if lesson:
+                answer = math_teaching.lesson_text(lesson)
+                for item in items:
+                    if item.get("kind") == "equation":
+                        item["text"] = lesson["answer"][:120]
+                    if item.get("explanation") and item["explanation"] not in answer:
+                        item.pop("explanation", None)
+            # Refine in the same coordinate system the model saw, before mapping a crop.
+            if not focused_math:
+                _align_equation_underline(selected_image or image, items)
+            if selection:
+                stamps = (screen_grounding.projection_stamp(annotation_display, viewport),
+                          screen_grounding.projection_stamp(target_display(), viewport_guard.stamp(annotation_window)))
+                items = scribble.map_items(items, dict(selection, projection_stamps=stamps))
+            # Explicit requests for a particular mark cannot be satisfied by
+            # an unrelated model-proposed mark.
+            requested_underline = bool(re.search(
+                r"\b(?:underline|alt[ıi]n[ıi] çiz|alt[ıi]n[ıi] ciz)\b", prompt or "", re.I))
+            if requested_underline:
+                items = [item for item in items if item["kind"] == "underline"]
+            elif GENERATED_VISUAL_RE.search(prompt or "") and re.search(
+                    r"\b(?:graph|plot|grafik\w*|grafiğ\w*|grafig\w*)\b", prompt or "", re.I):
+                items = [item for item in items if item["kind"] == "graph"]
+            elif (GENERATED_VISUAL_RE.search(prompt or "") and re.search(
+                    r"\b(?:geometry|geometric|geometri\w*)\b", prompt or "", re.I)):
+                items = [item for item in items if item["kind"] == "geometry"]
+            elif (re.search(r"^\s*(?:(?:please|hey)\s+|(?:can|could|would|will) you\s+"
+                            r"(?:please\s+)?)*(?:write|put)\b", prompt or "", re.I)
+                  or (GENERATED_VISUAL_RE.search(prompt or "") and re.search(
+                      r"\b(?:equation|formula|denklem\w*|formül\w*)\b", prompt or "", re.I))
+                  or re.search(r"\byaz(?:ar mısın|abilir misin)?(?:[.!?\s]*$)", prompt or "", re.I)):
+                items = [item for item in items if item["kind"] == "equation"]
+            if not items and (not lesson or requested_underline
+                              or VISUAL_REQUEST_RE.search(prompt or "")
+                              or GENERATED_VISUAL_RE.search(prompt or "")):
+                return (answer + " I could not place a reliable mark. Please ask again with the target visible.").strip()
+            visible_items = items[:1] if guide_turn else items
+            if items or lesson:
+                if cancel_event and cancel_event.is_set():
+                    return "Screen request cancelled."
+                # A request owns exactly one frame. The overlay checks target and
+                # viewport evidence independently before displaying the marks.
+                age = int(time.time() * 1000) - frame_info["captured_at_ms"]
+                if not 0 <= age <= screen_grounding.MAX_TURN_AGE_MS:
+                    return "The screen or target changed while I was answering. Please ask again."
+                with self._guide_lock:
+                    if (cancel_event and cancel_event.is_set()) or not (
+                            self.cfg.get("screen_context_consent")
+                            and self.cfg.get("companion_live_view_consent")):
+                        return "Screen request cancelled."
+                    if focused_math and (self._focus_turn.get() != self._focus_generation
+                                         or not selection.get("valid", lambda: False)()):
+                        return "Screen request cancelled."
+                    if (target_window() != annotation_window
+                            or target_display() != annotation_display
+                            or viewport_guard.stamp(annotation_window) != viewport
+                            or (guide_turn is not None and self._guide is not guide_turn)):
+                        return "The screen or target changed while I was answering. Please ask again."
+                    if visible_items:
+                        self.on_event({"type": "visual_annotations", "_viewport": viewport,
+                                       "_frame_info": {k: v for k, v in frame_info.items() if k != "viewport"},
+                                       "_selection": ({k: selection[k] for k in ("window", "region", "bounds")}
+                                                      if selection else None),
+                                       "_cancel_event": cancel_event,
+                                       "items": visible_items,
+                                       "duration_ms": 12000})
+                    if (guide_turn is None and SCREEN_SOLUTION_RE.search(prompt or "") and
+                            annotation_window == actions.foreground_window_identity() and
+                            not (cancel_event and cancel_event.is_set())):
+                        self._guide = (prompt[:500], answer[:600], time.monotonic()+180, annotation_window)
+        if ((cancel_event and cancel_event.is_set()) or not self.cfg.get("screen_context_consent")
+                or (source == "companion" and not self.cfg.get("companion_live_view_consent"))):
+            return "Screen request cancelled."
+        if focused_math and self._focus_turn.get() != self._focus_generation:
+            return "Screen request cancelled."
+        if lesson and not _visual_answer_ambiguous(answer):
+            lesson = teaching_profile.present(lesson, self.cfg.get("teaching_v1"))
+            answer = math_teaching.lesson_text(lesson)
+            self.on_event({"type": "math_lesson", "lesson": lesson})
+        elif unverified and not annotate and not _visual_answer_ambiguous(answer):
+            answer = ("I could not verify the complete equation locally. "
+                      "Please provide one legible arithmetic expression or linear or quadratic equation.")
+        elif missing_math and not annotate and _numeric_screen_answer(answer) and not _visual_answer_ambiguous(answer):
+            answer += " This answer could not be verified locally."
         return answer
 
     @staticmethod
@@ -1585,7 +2129,8 @@ class Brain:
             return "I could not use that application or window name."
         return self._dispatch(proposal.name, proposal.args)
 
-    def _request_sensitive_action(self, name: str, args: dict, generation: int) -> str:
+    def _request_sensitive_action(self, name: str, args: dict, generation: int, *, chat=None,
+                                  connection=None) -> str:
         proposal = action_policy.review_direct_action(name, args)
         if proposal is None:
             return "I could not validate that action."
@@ -1598,6 +2143,8 @@ class Brain:
             if self._model_proposal is not None:
                 return "Another action is awaiting confirmation. Please answer yes or no."
             self._model_proposal = (proposal, time.monotonic() + 60.0)
+            self._model_proposal_chat = chat
+            self._model_proposal_connection = connection
         audit.log("Requested sensitive action approval", source="action")
         return f"Proposed action: {proposal.preview}. Say yes to confirm or no to cancel."
 
@@ -1657,7 +2204,7 @@ class Brain:
             audit.log("Processed confirmed data action", source="action")
             return result
         if name == "type_text":
-            return "Typing into other applications is unavailable until the target window can be reviewed and confirmed."
+            return "To insert text into another app, use Commands → Review open windows and confirm the exact empty field."
         if name == "empty_recycle_bin":
             if not confirmed or args != {}:
                 audit.log("Blocked unconfirmed destructive action", ok=False, source="action")
@@ -1674,7 +2221,6 @@ class Brain:
             "volume": lambda a: actions.volume(str(a.get("direction", "up"))),
             "set_brightness": lambda a: actions.set_brightness(int(a.get("percent", 50))),
             "add_note": lambda a: actions.add_note(str(a.get("text", ""))),
-            "type_text": lambda a: actions.type_text(str(a.get("text", ""))),
             "set_timer": lambda a: actions.set_timer(minutes * 60, str(a.get("label", "")), self.on_speak),
             "set_reminder": lambda a: actions.set_timer(minutes * 60, str(a.get("label", "")), self.on_speak),
             "read_clipboard": lambda a: actions.read_clipboard(),
@@ -1718,6 +2264,140 @@ class Brain:
         self._refresh_memory()
         return memory.remember_reply(item)
 
+    @staticmethod
+    def _connected_settings_digest(plugin) -> bytes:
+        settings = getattr(plugin, "settings", {})
+        settings = settings.copy() if isinstance(settings, dict) else {}
+        encoded = json.dumps(settings, sort_keys=True, ensure_ascii=True, default=str).encode("utf-8")
+        return hashlib.sha256(encoded).digest()
+
+    def _connected_source_current(self, connection) -> bool:
+        name, plugin, instance, revision, lifecycle, digest = connection
+        with PLUGIN_STATE_LOCK:
+            app = getattr(self, "_app", None)
+            plugins = getattr(getattr(app, "plugins", None), "plugins", {})
+            return (plugins.get(name) is plugin and plugin.enabled and plugin.reviewed
+                    and plugin.instance is instance and getattr(plugin, "settings_revision", 0) == revision
+                    and getattr(plugin, "lifecycle_revision", 0) == lifecycle
+                    and self._connected_settings_digest(plugin) == digest)
+
+    def _connected_browser_request(self, text: str, generation: int) -> Optional[str]:
+        app = getattr(self, "_app", None)
+        chat = getattr(getattr(app, "history", None), "current", None)
+        opening = re.fullmatch(r"(?:open result (\d{1,4})(?: in (?:the )?browser)?|(\d{1,4})\.? sonucu (?:tarayıcıda |tarayicida )?(?:aç|ac))[.!?]?", text, re.I)
+        if opening:
+            index = int(opening.group(1) or opening.group(2)) - 1
+            with self._model_proposal_lock:
+                saved = self._browser_results
+                if saved and time.monotonic() >= saved[2]:
+                    self._browser_results = saved = None
+                if (generation != self._model_proposal_generation or not saved
+                        or saved[0] != chat or not 0 <= index < len(saved[1])):
+                    return "Choose a number from the latest connected-app search in this chat."
+                url = saved[1][index]
+                connection = saved[3][index]
+                self._browser_results = None
+            if not self._connected_source_current(connection):
+                return "That connection changed. Search again before opening a result."
+            return self._request_sensitive_action("open_url", {"url": url}, generation, chat=chat,
+                                                  connection=connection)
+
+        match = re.fullmatch(r"(?:search (connected apps|github|notion) for (.+)|(bağlı uygulamalarda|bagli uygulamalarda|github|notion) (.+?) ara|(github|notion) (?:search|ara) (.+))", text, re.I)
+        if not match:
+            return None
+        source, query = next((s.lower(), q.strip()) for s, q in zip(match.groups()[::2], match.groups()[1::2]) if s)
+        if not action_policy.valid_desktop_text(query) or len(query) > 256:
+            return "Enter a single search query of up to 256 characters."
+        if not chat:
+            return "Open a chat before searching connected apps."
+        with self._model_proposal_lock:
+            if generation != self._model_proposal_generation:
+                return "Search cancelled."
+            self._browser_results = None
+            self._browser_search_id += 1
+            search_id = self._browser_search_id
+        plugins = getattr(getattr(app, "plugins", None), "plugins", {})
+        urls, lines, sections, connections = [], [], [], []
+        for name in ([source] if source in {"github", "notion"} else ["github", "notion"]):
+            with self._model_proposal_lock:
+                if (generation != self._model_proposal_generation or search_id != self._browser_search_id
+                        or chat != getattr(getattr(app, "history", None), "current", None)
+                        or (self._turn_cancel.get() and self._turn_cancel.get().is_set())):
+                    return "Search cancelled."
+            # Commit the search to this connection and immutable settings together.
+            # Network I/O runs after releasing the state lock.
+            with PLUGIN_STATE_LOCK, self._model_proposal_lock:
+                if (generation != self._model_proposal_generation or search_id != self._browser_search_id
+                        or chat != getattr(getattr(app, "history", None), "current", None)
+                        or (self._turn_cancel.get() and self._turn_cancel.get().is_set())):
+                    return "Search cancelled."
+                plugin = plugins.get(name)
+                if not plugin or not plugin.enabled or not plugin.reviewed or not plugin.instance:
+                    continue
+                instance = plugin.instance
+                connection = (name, plugin, instance, getattr(plugin, "settings_revision", 0),
+                              getattr(plugin, "lifecycle_revision", 0),
+                              self._connected_settings_digest(plugin))
+                settings = getattr(plugin, "settings", {})
+                snapshot = MappingProxyType(settings.copy() if isinstance(settings, dict) else {})
+            def authorize_search():
+                # Linearize permission to start immediately before the HTTP request.
+                with PLUGIN_STATE_LOCK, self._model_proposal_lock:
+                    return (self._connected_source_current(connection)
+                            and generation == self._model_proposal_generation
+                            and search_id == self._browser_search_id
+                            and chat == getattr(getattr(app, "history", None), "current", None)
+                            and not (self._turn_cancel.get() and self._turn_cancel.get().is_set()))
+            try:
+                rows = instance.search_links(query, settings=snapshot, authorize=authorize_search)
+            except Exception:
+                if not self._connected_source_current(connection):
+                    sections.append((name, None, "Connection changed during search."))
+                    continue
+                sections.append((name, None, "Search failed. Check the connection and plugin settings."))
+                audit.log(f"{name} search failed", ok=False, source="plugin")
+                continue
+            if not self._connected_source_current(connection):
+                sections.append((name, None, "Connection changed during search."))
+                continue
+            audit.log(f"Searched {name}", source="plugin")
+            valid_rows = []
+            for title, url, detail in rows[:5]:
+                if not isinstance(url, str):
+                    continue
+                if name == "github":
+                    valid = re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", url)
+                    valid = valid and all(part not in {".", ".."} for part in url.split("/")[-2:])
+                else:
+                    valid = re.fullmatch(r"https://www\.notion\.so/[0-9a-f]{32}", url)
+                if valid:
+                    valid_rows.append((title, url, detail))
+            sections.append((name, connection, valid_rows))
+        with PLUGIN_STATE_LOCK, self._model_proposal_lock:
+            if (generation != self._model_proposal_generation or search_id != self._browser_search_id
+                    or chat != getattr(getattr(app, "history", None), "current", None)
+                    or (self._turn_cancel.get() and self._turn_cancel.get().is_set())):
+                return "Search cancelled."
+            for name, connection, rows in sections:
+                if connection is None:
+                    lines.append(f"{name}: {rows}")
+                    continue
+                if not self._connected_source_current(connection):
+                    lines.append(f"{name}: Connection changed during search.")
+                    continue
+                if not rows:
+                    lines.append(f"{name}: No matches.")
+                for title, url, detail in rows:
+                    urls.append(url)
+                    connections.append(connection)
+                    title = " ".join(str(title).split())[:160]
+                    detail = " ".join(str(detail).split())[:160]
+                    lines.append(f"{len(urls)}. [{name}] {title} — {detail}")
+            self._browser_results = (chat, tuple(urls), time.monotonic() + 180.0, tuple(connections))
+        if urls:
+            lines.append("Say ‘open result 1’ to open a match in your browser.")
+        return "\n".join(lines) or "Enable GitHub or Notion under Settings → Plugins to search connected apps."
+
     def _dispatch_plugin_command(self, text: str) -> str:
         """Check if any enabled plugin has a command matching the input."""
         try:
@@ -1728,7 +2408,7 @@ class Brain:
             if not plugins:
                 return ""
             for plugin in plugins.plugins.values():
-                if not plugin.enabled or not plugin.instance:
+                if not plugin.enabled or not plugin.reviewed or not plugin.instance:
                     continue
                 # Check if plugin has get_commands method
                 if hasattr(plugin._api, 'get_commands'):
@@ -1749,7 +2429,7 @@ class Brain:
                                     except TypeError:
                                         # Fallback for handlers that don't accept args
                                         result = handler()
-                                    audit.log("Ran plugin command", f"{cmd_name} · {text}", source="plugin")
+                                    audit.log("Ran plugin command", cmd_name, source="plugin")
                                     return result
         except Exception:
             pass

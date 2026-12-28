@@ -20,9 +20,10 @@ Get-FileHash .\__SETUP_NAME__ -Algorithm SHA256
 
 ## What changed
 
-- Ask for a screen walkthrough in Turkish or English. Next step checks a new frame, and guidance pauses when the foreground window changes.
-- Improved local Ollama equation answers, underline placement and readability. Underlined text can track horizontal and vertical scrolling when it remains visually identifiable.
-- Updated the companion heartbeat, thinking dots, click ripple and visual note styling.
-- Added local read-only button inspection for a selected window. Cross-app typing and clicking remain outside this release.
+- Explore illustrated notes with zoomable 2D diagrams and rotatable 3D scenes. Use Front, Side and Top to change the viewing angle.
+- Follow step-by-step math lessons with visual cues, narration timing and lesson recall.
+- Mark an area with a cursor trail while talking to focus a screen question.
+- Try dictation, connected app settings and revised desktop controls.
+- Review desktop action plans before approval. Draft insertion waits for the verified target window and supports cancellation.
 
-Live PDF walkthroughs and mixed-DPI behavior still need desktop validation.
+Desktop automation and mixed-DPI layouts still need real-world testing. Model-generated diagrams depend on the selected provider.

@@ -8,10 +8,13 @@ import hmac
 import json
 import mimetypes
 import os
+import re
 import socket
 import threading
 import time
 import traceback
+import uuid
+import unicodedata
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,23 +27,486 @@ import approval_drafts
 import audit
 import autostart
 import config
+import desktop_guard
+import desktop_plan
 import desktop_inspection
 import file_review
 import history
 import memory
+import math_teaching
+import teaching_profile
+import geometry_steps
 import plugins
 import reminders
 import recycle_broker
 import routines
+import screen_grounding
+import scribble
+import focus_question
+import lesson_session
+import lesson_recall
+import speech_sync
+import suggestion_policy
+import shell as desktop_shell
 import updater
 import visual_notes
+import note_scene
+import viewport_guard
 import windows_file_identity
-from brain import Brain, VISUAL_SCHEMA_VERSION
+from brain import (Brain, SCENE_PROTOCOL, VISUAL_SCHEMA_VERSION, VISUAL_RESPONSE_MARKER,
+                   _parse_visual_response, _sample_graph, current_screen_request, selection_applies)
 from voice import Listener, Speaker, WakeWordListener, list_microphones
 
 ROOT = config.APP_DIR
 UI_DIR = ROOT / "ui"
 MAX_REQUEST_BODY = 1_048_576
+
+
+def _drawing_normalize(text):
+    normalized = unicodedata.normalize("NFKD", text.casefold().replace("ı", "i"))
+    return "".join(c for c in normalized if not unicodedata.combining(c))
+
+
+def _drawing_contextual(text):
+    if current_screen_request(text):
+        return True
+    return bool(re.search(
+        r"\b(?:(?:my|this|your|the current|the visible) (?:screen|display)|"
+        r"(?:on|in|from|of) the (?:screen|display)|"
+        r"(?:selected|highlighted) (?:text|region|area|object|part|item)|"
+        r"(?:my|the|this) selection|ekrandaki\w*|ekranimdaki\w*|ekranima|ekranimda|"
+        r"ekrana|secili\s+\w+|sectigim\s+\w+)\b", text, re.I))
+
+
+_THREE_D = r"(?:3\s*[- ]?\s*[db]|three[- ]dimensional|(?:uc|3) boyutlu)"
+_TWO_D = r"(?:2\s*[- ]?\s*[db]|two[- ]dimensional|(?:iki|2) boyutlu)"
+
+
+def _unsafe_visual_input(text):
+    return bool(re.search(
+        r"(?:[a-z][a-z0-9+.-]*://|(?:javascript|data|file):|www\.|[a-z]:[\\\\/]|"
+        r"(?:^|\s)(?:/[a-z_][\w./-]*|\\\\)|\x60{3}|<script\b)", text or "", re.I))
+
+
+def _drawing_dimension(text):
+    if re.search(r"\b(?:in|as)\s+(?:" + _THREE_D + r"|(?:three|3) dimensions)\b", text):
+        return "3d"
+    if re.search(r"\b(?:in|as)\s+(?:" + _TWO_D + r"|(?:two|2) dimensions)\b", text):
+        return "2d"
+    if re.search(r"\bmodel(?:inin|in|lerinin)\s+(?:sema\w*|diyagram\w*|diagram\w*|cizim\w*)\b", text):
+        return "2d"
+    # The subject after "of" can itself be a 3D object in a 2D diagram.
+    head = re.split(r"\b(?:of|about|for|depicting)\b", text, maxsplit=1)[0]
+    if re.search(r"\b" + _TWO_D + r"\b", head):
+        return "2d"
+    if re.search(r"\b" + _THREE_D + r"\b", head):
+        if re.search(r"\b" + _THREE_D + r"\s+(?:printers?|printing|glasses|cinema|yazici\w*|baski\w*)\b", head):
+            return "2d"
+        return "3d"
+    return None
+
+
+def graph_mode(text):
+    """Identify an affirmative standalone graph request and its dimension."""
+    text = (text or "").strip()
+    normalized = _drawing_normalize(text)
+    if not text or len(text) > 1000 or _drawing_contextual(normalized) or _unsafe_visual_input(text):
+        return None
+    if re.search(r"\b(?:don['’]?t|do not|never|not to|no need|cizme\w*)\b", normalized):
+        return None
+    english = re.match(
+        r"^\s*(?:(?:please|hey)\s+|(?:can|could|would|will) you\s+(?:please\s+)?|i (?:want|need) you to\s+)*"
+        r"(?:draw|plot|generate|create|make)\s+(?:(?:an?|the)\s+)?"
+        r"(?:(?:" + _THREE_D + "|" + _TWO_D + r")\s+)?(?:graph|plot|surface plot)\b|"
+        r"^\s*(?:please\s+)?plot\s+(?:y\s*=|z\s*=|f\(x(?:\s*,\s*y)?\)\s*=|x\b)", normalized)
+    turkish = re.fullmatch(
+        r"\s*(?:(?:lutfen|bana)\s+)*(?:[^\n]{0,80}\s+)?"
+        r"(?:grafik(?:i|ini)?|grafig(?:i|ini))\s*"
+        r"(?:(?:" + _THREE_D + "|" + _TWO_D + r")\s+)?ciz(?:er misin|ebilir misin)?[.!?\s]*", normalized)
+    if not english and not turkish:
+        return None
+    if re.match(r"\s*(?:please\s+)?plot\s+(?:z\s*=|f\(x\s*,\s*y\))", normalized):
+        return "3d"
+    if re.search(r"\b(?:in|as)\s+(?:" + _THREE_D + r"|(?:three|3) dimensions)\b", normalized):
+        return "3d"
+    return _drawing_dimension(normalized) or "2d"
+
+
+def standalone_graph_request(text: str) -> bool:
+    return graph_mode(text) is not None
+
+
+def drawing_mode(text: str) -> str | None:
+    """Recognize affirmative, standalone drawing commands in English and Turkish."""
+    text = (text or "").strip()
+    if not text or len(text) > 1000 or _drawing_contextual(_drawing_normalize(text)):
+        return None
+    normalized = _drawing_normalize(text)
+    if re.search(r"\b(?:don['’]?t|do not|never|not to|no need|cizme|cizmeyin|gosterme|olusturma)\b", normalized):
+        return None
+    dimension = _drawing_dimension(normalized)
+    english = re.match(
+        r"^(?:(?:please|hey|helpie)\s+|(?:can|could|would|will) you\s+(?:please\s+)?|"
+        r"i (?:want|need) you to\s+)*"
+        r"(?:(?:draw|illustrate|visualize|create|generate|make|model)\s+|show(?: me)?\s+)(.+)", normalized)
+    turkish = re.fullmatch(
+        r"(?:(?:lutfen|bana)\s+)*(.{1,150}?)\s+"
+        r"(?:ciz|goster|olustur|modelle)(?:er misin|ebilir misin|ar misin|abilir misin)?"
+        r"(?:\s+lutfen)?[.!?\s]*",
+        normalized)
+    plot = re.match(r"^(?:(?:please|hey)\s+|(?:can|could|would|will) you\s+(?:please\s+)?|"
+                    r"i (?:want|need) you to\s+)*plot\s+", normalized)
+    if (english or turkish or plot) and _unsafe_visual_input(text):
+        return "invalid"
+    if standalone_graph_request(text):
+        return None
+    if english:
+        verb = normalized[english.start():english.start(1)].strip()
+        subject = english.group(1)
+        if re.match(r"(?:me\s+)?(?:an?\s+)?(?:conclusions?|attention|comparisons?|distinctions?|"
+                    r"parallels|parallels?\s+(?:between|with|to)|blank|"
+                    r"breath|breathing|inspiration|bath|curtains?|funds|cards?|from|on|upon|"
+                    r"equations?|formulas?|geometry)\b", subject):
+            return None
+        if (re.search(r"\b(?:show|create|generate|make)\b", verb)) and not (
+                dimension or re.search(r"\b(?:diagram|drawing|illustration|model|chart|picture|sketch)\b", subject)):
+            return None
+        output = re.split(r"\b(?:of|about|for|depicting|showing|illustrating|representing)\b",
+                          subject, maxsplit=1)[0].strip(" .!?")
+        model_output = bool(re.search(r"\bmodel$", output) or re.search(r"\bmodel$", verb))
+        return dimension or ("3d" if model_output else "2d")
+    if turkish:
+        model_output = bool(re.search(r"\bmodel(?:i|ini|ler|leri|lerini)?$", turkish.group(1)))
+        return dimension or ("3d" if model_output else "2d")
+    return None
+
+
+def standalone_scene_request(text: str) -> bool:
+    return drawing_mode(text) == "3d"
+
+
+_drawing_slots = threading.BoundedSemaphore(2)
+
+
+def _drawing_chat(llm, prompt, cancel_event=None):
+    """Bound concurrent isolated requests and discard results after cancellation."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    if not _drawing_slots.acquire(blocking=False):
+        return None
+    done, result = threading.Event(), []
+
+    def run():
+        try:
+            import copy
+            isolated = copy.copy(llm)
+            isolated.history = []
+            isolated.memory_text = ""
+            isolated._visual_protocol = True
+            isolated._visual_output_tokens = 2400
+            isolated._visual_cancel = cancel_event
+            if cancel_event is None or not cancel_event.is_set():
+                result.append(isolated.chat(prompt))
+        except Exception:
+            pass
+        finally:
+            _drawing_slots.release()
+            done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    deadline = time.monotonic() + 240
+    while not done.wait(.05):
+        if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() >= deadline:
+            return None
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    return result[0] if result else None
+
+
+def _drawing_payload(reply, marker, validator):
+    if not isinstance(reply, str) or len(reply) > note_scene.MAX_SCENE_BYTES:
+        raise ValueError("Invalid drawing response.")
+    answer, found, raw = reply.partition(marker)
+    if not found:
+        raise ValueError("Missing drawing.")
+    raw = raw.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.S | re.I)
+
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("Duplicate drawing field.")
+            result[key] = value
+        return result
+
+    answer = answer.strip()
+    if len(answer) > 1000 or re.search(r"(?:[a-z][a-z0-9+.-]*://|(?:javascript|data|file):|"
+                                       r"www\.|[a-z]:[\\/]|\x60{3}|<script\b)", answer, re.I):
+        raise ValueError("Invalid drawing explanation.")
+    scene = validator(json.loads(fenced.group(1) if fenced else raw, object_pairs_hook=pairs))
+    if any(re.search(r"[a-z]:[\\\\/]|(?:^|\s)(?:/|\\\\)|[<>]", label["text"], re.I)
+           for label in scene["labels"]):
+        raise ValueError("Invalid drawing label.")
+    return answer, scene
+
+
+def generate_paper_diagram(llm, text, cancel_event=None):
+    if cancel_event is not None and cancel_event.is_set():
+        return "", []
+    if not llm.available:
+        if re.fullmatch(r"\s*(?:please )?draw (?:a |the )?(?:diagram of (?:the )?)?water cycle[.!?\s]*", text, re.I):
+            return "The water cycle includes evaporation, condensation, precipitation and collection.", [
+                {"kind": "scene2d", "scene": note_scene.water_cycle_diagram()}]
+        return "Drawing creation needs a configured AI provider in Settings.", []
+    prompt = (
+        "Create a clear labeled educational 2D diagram of the requested subject. Answer briefly in English, "
+        "then append [[HELPIE_DIAGRAM]] followed by JSON only. Schema: "
+        '{"version":1,"shapes":[{"kind":"rect","x":0.1,"y":0.2,"width":0.3,"height":0.2,'
+        '"color":"#24465c","fill":"#dce9f0"},{"kind":"arrow","points":[[0.4,0.3],[0.7,0.3]],'
+        '"color":"#3984af"}],"labels":[{"text":"Input","x":0.15,"y":0.3,"color":"#24465c"}]}. '
+        "Shapes: rect or ellipse with x,y,width,height,color,fill. line or arrow with two points and color. "
+        "curve with 3 or 4 Bezier points and color. polygon with 3 to 12 points, color and fill. "
+        "Coordinates range 0 to 1, origin top left. Use up to 96 shapes and 64 labels. "
+        "Use topic-specific shapes, connectors and short English labels. Never include code, URLs, files or "
+        "extra fields. If unable to represent the subject, explain briefly without the marker. Request: " + text[:1000])
+    try:
+        answer, scene = _drawing_payload(_drawing_chat(llm, prompt, cancel_event), "[[HELPIE_DIAGRAM]]",
+                                        note_scene.validate_diagram)
+        return answer or "Here is your labeled diagram.", [{"kind": "scene2d", "scene": scene}]
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        return "I could not create a valid diagram. Try a simpler subject or check your provider.", []
+
+
+def _schematic_subject(text):
+    """Recognize only standalone requests for the supported fallback subjects."""
+    normalized = _drawing_normalize(text)
+    subject = r"(atom|cone|heart)"
+    dimension = r"(?:3\s*[- ]?\s*d|three[- ]dimensional)"
+    prefix = r"(?:(?:please |(?:can|could|would|will) you (?:please )?)?)(?:show(?: me)?|draw|create|make|model) "
+    patterns = (
+        rf"{prefix}(?:an? |the )?{dimension} (?:model of (?:an? |the )?)?{subject}",
+        rf"{prefix}(?:an? |the )?(?:model of (?:an? |the )?)?{subject} (?:in|as) {dimension}",
+    )
+    for pattern in patterns:
+        match = re.fullmatch(pattern + r"[.!?\s]*", normalized)
+        if match:
+            return match.group(1)
+    match = re.fullmatch(
+        r"(?:(?:lutfen|bana) )*(atom(?:u|unu)?|koni(?:yi)?|kalb(?:i|ini)?|kalp) "
+        r"(?:uc|3) boyutlu (?:goster|ciz|olustur)[.!?\s]*", normalized)
+    if match:
+        word = match.group(1)
+        return "atom" if word.startswith("atom") else "cone" if word.startswith("koni") else "heart"
+    return None
+
+
+def _schematic_fallback(subject):
+    explanations = {
+        "atom": "The nucleus is central. The surrounding paths are illustrative, and do not show actual electron trajectories.",
+        "cone": "A cone has a circular base and an apex. The dashed line shows its height.",
+        "heart": "The four chambers are shown with arrows from each atrium to its ventricle. The layout is simplified.",
+    }
+    return (f"Here is a 2D schematic of the {subject}. " + explanations[subject],
+            [{"kind": "scene2d", "scene": note_scene.schematic_diagram(subject)}])
+
+
+def _scene_matches_subject(scene, subject):
+    terms = {
+        "atom": r"\b(?:atom|atomic|nucleus|proton|neutron|electron|orbital)s?\b",
+        "cone": r"\b(?:cone|apex|base|radius|height|slant)\b",
+        "heart": r"\b(?:heart|atrium|atria|ventricle|aorta|valve)s?\b",
+    }
+    return any(re.search(terms[subject], label["text"], re.I) for label in scene["labels"])
+
+
+def generate_paper_scene(llm, text: str, cancel_event=None) -> tuple[str, list[dict]]:
+    if cancel_event is not None and cancel_event.is_set():
+        return "", []
+    if re.fullmatch(
+        r"(?:(?:please |(?:can|could|would|will) you (?:please )?)?"
+        r"(?:show(?: me)? |draw(?: me)? |create |make )(?:an? )?(?:3\s*[- ]?\s*d|three[- ]dimensional) "
+        r"(?:(?:anatomy |anatomical )?shark|model of (?:an? )?shark)(?: model| anatomy)?"
+        r"|(?:(?:lutfen|bana) )*kopek\s*balig(?:ini|i)? (?:uc|3) boyutlu (?:goster|ciz|olustur))"
+        r"[.!?\s]*", _drawing_normalize(text)):
+        return ("Here is a rotatable shark anatomy illustration. The labels identify the dorsal fin, "
+                "pectoral fin, gill slits, eye and caudal fin.",
+                [{"kind": "scene3d", "scene": note_scene.shark_scene()}])
+    subject = _schematic_subject(text)
+    if not llm.available:
+        if subject:
+            return _schematic_fallback(subject)
+        return "3D scene creation needs a configured AI provider in Settings.", []
+    marker = "[[HELPIE_SCENE]]"
+    prompt = SCENE_PROTOCOL + " Request: " + text[:1000]
+    try:
+        answer, scene = _drawing_payload(_drawing_chat(llm, prompt, cancel_event), marker, note_scene.validate_model_scene)
+        if cancel_event is not None and cancel_event.is_set():
+            return "", []
+        if subject and not _scene_matches_subject(scene, subject):
+            return _schematic_fallback(subject)
+        return answer.strip() or "Here is your 3D illustration.", [{"kind": "scene3d", "scene": scene}]
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        if cancel_event is not None and cancel_event.is_set():
+            return "", []
+        if subject:
+            return _schematic_fallback(subject)
+        return "I could not represent that reliably as a 3D scene. Try a simpler subject.", []
+
+
+def generate_paper_graph(llm, text: str, cancel_event=None) -> tuple[str, list[dict]]:
+    if _unsafe_visual_input(text):
+        return "Please describe the subject in words without including code, links or file paths.", []
+    if graph_mode(text) == "3d":
+        return "A 3D graph is not supported yet. I can draw a 2D graph if you provide a function of x.", []
+    if not llm.available:
+        return "Graph creation needs a configured AI provider in Settings.", []
+    prompt = ("Create the requested mathematical graph using text only. Do not access a screen or use tools. "
+              "Explain briefly, then append " + VISUAL_RESPONSE_MARKER +
+              ' followed by JSON in this form: {"version":1,"items":[{"kind":"graph",'
+              '"x":0.1,"y":0.1,"width":0.8,"height":0.8,"expression":"x^2"}]}. '
+              "Use a bounded mathematical expression in x with ^ for powers. Request: " + text[:1000])
+    reply = _drawing_chat(llm, prompt, cancel_event)
+    answer, items = _parse_visual_response(reply or "")
+    graphs = [item for item in items if item.get("kind") == "graph"]
+    return (answer, graphs) if graphs else ("I could not create a valid graph. Please try again.", [])
+_desktop_indicator_lock = threading.Lock()
+
+
+def _math_card_items(lesson):
+    items = [lesson]
+    scene = geometry_steps.scene_for_lesson(lesson)
+    if scene:
+        items.append(scene)
+        return items
+    expression = math_teaching.graph_expression(lesson)
+    if expression:
+        try:
+            segments, bounds = _sample_graph(expression, with_bounds=True)
+            items.append({"kind": "graph", "x": .1, "y": .1, "width": .8, "height": .7,
+                          "expression": expression, "segments": segments, "y_range": bounds})
+        except (ValueError, ArithmeticError, OverflowError):
+            pass
+    return items
+
+
+def _math_segments(lesson):
+    return speech_sync.math_segments(lesson)
+
+
+def _geometry_segments(answer):
+    return [(line, [], 1.0) for line in re.split(r"(?<=\.)\s+", answer) if line]
+
+
+def _explanation_segments(answer, links):
+    """Associate marks only with unambiguous spans in the answer."""
+    answer = answer or ""
+    if len(answer) > 32000:
+        return []
+    spans = []
+    for match in re.finditer(r".+?(?:[.!?…](?=\s|$)|$)", answer, re.S):
+        start, end = match.span()
+        while start < end:
+            while start < end and answer[start].isspace():
+                start += 1
+            if start == end:
+                break
+            stop = end
+            if stop - start > 220:
+                stop = answer.rfind(" ", start + 1, start + 221)
+                if stop <= start:
+                    stop = start + 220
+            spans.append((start, stop))
+            start = stop
+            if len(spans) > 256:
+                return []
+    locations = []
+    for phrase, index in links:
+        if not phrase:
+            continue
+        start = answer.find(phrase)
+        if start >= 0 and start == answer.rfind(phrase):
+            locations.append((start, start + len(phrase), index))
+    segments = []
+    for start, end in spans:
+        piece = answer[start:end].strip()
+        # A phrase can cross a sentence or length boundary. Its unique start
+        # determines the segment that reveals the mark.
+        indices = [index for left, _right, index in locations if start <= left < end]
+        segments.append((piece, indices, max(.8, min(5.0, len(piece.split()) * .30))))
+    # Keep even late segments reachable within the annotation lifetime.
+    total = sum(delay for _, _, delay in segments)
+    if total > 10:
+        segments = [(piece, indices, delay * 10 / total) for piece, indices, delay in segments]
+    return segments
+
+
+def _hide_desktop_indicator_when_finished(app) -> None:
+    while (app.desktop_actions.status()["state"] in {"armed", "stopping"}
+           or app.desktop_tasks.status()["state"] in {"running", "stopping"}):
+        time.sleep(0.1)
+    with _desktop_indicator_lock:
+        if (app.desktop_actions.status()["state"] not in {"armed", "stopping"}
+                and app.desktop_tasks.status()["state"] not in {"running", "stopping"}):
+            desktop_shell.request("hide-desktop-action")
+
+
+def _confirm_desktop_action(app, token):
+    if not os.environ.get("HELPIE_CONTROL_TOKEN", "").strip():
+        raise RuntimeError("A visible desktop stop control requires the desktop shell.")
+    with _desktop_indicator_lock:
+        if (app.desktop_actions.status()["state"] in {"armed", "stopping"}
+                or app.desktop_tasks.status()["state"] in {"running", "stopping"}):
+            raise ValueError("A desktop action is already running.")
+        app.desktop_indicator_mode = "action"
+        app.desktop_indicator_ready.clear()
+        if not desktop_shell.request("desktop-action") or not app.desktop_indicator_ready.wait(4):
+            desktop_shell.request("hide-desktop-action")
+            raise RuntimeError("Could not show the desktop action stop control.")
+        try:
+            status = app.desktop_actions.confirm(token)
+        except ValueError:
+            desktop_shell.request("hide-desktop-action")
+            raise
+        threading.Thread(target=_hide_desktop_indicator_when_finished, args=(app,), daemon=True,
+                         name="helpie-desktop-indicator").start()
+        return status
+
+
+def _confirm_desktop_task(app, token):
+    """Show a non-activating stop control before consuming the task approval."""
+    if not desktop_shell.available():
+        raise RuntimeError("A visible desktop stop control requires the desktop shell.")
+    with _desktop_indicator_lock:
+        if (app.desktop_actions.status()["state"] in {"armed", "stopping"}
+                or app.desktop_tasks.status()["state"] in {"running", "stopping"}):
+            raise ValueError("A desktop task is already running.")
+        app.desktop_indicator_mode = "task"
+        app.desktop_indicator_previous_task_id = app.desktop_tasks.status()["task_id"]
+        app.desktop_indicator_ready.clear()
+        if not desktop_shell.request("desktop-action") or not app.desktop_indicator_ready.wait(4):
+            desktop_shell.request("hide-desktop-action")
+            raise RuntimeError("Could not show the desktop task stop control.")
+        try:
+            status = app.desktop_tasks.start(token, app.desktop_plan_drafts)
+        except Exception:
+            desktop_shell.request("hide-desktop-action")
+            raise
+        threading.Thread(target=_hide_desktop_indicator_when_finished, args=(app,), daemon=True,
+                         name="helpie-desktop-task-indicator").start()
+        return status
+
+
+def _desktop_escape_pressed(app):
+    """Clear the visible frame when the active task's Escape monitor stops."""
+    try:
+        pressed = desktop_inspection.escape_pressed()
+    except Exception:
+        app.clear_visual_annotations()
+        raise
+    if pressed:
+        app.clear_visual_annotations()
+    return pressed
 
 
 VOICES = [
@@ -114,20 +580,32 @@ class App:
         self._voice_turn_guard = threading.Lock()
         self._voice_cancel: Optional[threading.Event] = None
         self._turns_lock = threading.Lock()
+        self._suggestions = suggestion_policy.SuggestionWindow()
+        self._dictating = False
         self._active_turns: set[threading.Event] = set()
         self._push_to_talk_stop = threading.Event()
         self._push_to_talk_stop.set()
         self._push_to_talk_guard = threading.Lock()
         self._pointer_state_lock = threading.Lock()
+        self._pointer_sample_lock = threading.Lock()
         self._pointer_left_down = False
         self._pointer_click_id = 0
+        self.scribble = scribble.ScribbleSession()
         self._listening = False
         self._voice_level = 0.0
         self.file_review_drafts = file_review.ReviewDrafts(
             native_reader=windows_file_identity.read_guarded_identity if os.name == "nt" else None)
         self.recycle_broker = recycle_broker.RecycleBroker(verify=lambda _candidate: False)
         self.ui_action_drafts = approval_drafts.ApprovalDrafts()
+        self.desktop_plan_drafts = approval_drafts.DesktopPlanDrafts()
+        self.desktop_tasks = desktop_guard.DesktopTaskRunner(
+            desktop_inspection.DesktopPlanAdapter(actions), audit.desktop_step,
+            escape_reader=lambda: _desktop_escape_pressed(self))
         self.window_selections = desktop_inspection.WindowSelections(actions.list_windows, actions._window_pid)
+        self.desktop_actions = desktop_inspection.DesktopActions(self.window_selections, audit.log)
+        self.desktop_indicator_ready = threading.Event()
+        self.desktop_indicator_mode = "action"
+        self.desktop_indicator_previous_task_id = None
         self._speech_level: Optional[float] = None
         self._speech_error = ""
         self._speech_error_until = 0.0
@@ -147,6 +625,19 @@ class App:
             "revision": 0, "items": [], "expires_at": 0.0,
         }
         self._latest_visual_answer = {"items": [], "expires_at": 0.0}
+        self._paper_lock = threading.Lock()
+        self._recall_lock = threading.RLock()
+        self._paper_answer = None
+        self._paper_thread = None
+        self._recall_choice = None
+        self._paper_answers = {}
+        self._response_cards = {}
+        self._card_speech = {}
+        self._speech_schedule_lock = threading.RLock()
+        self._speech_turn_id = 0
+        self._speech_sync_lock = threading.RLock()
+        self._speech_sync = None
+        self._speech_sync_state = None
         self._turn = 0
         self.server: Optional[ThreadingHTTPServer] = None
 
@@ -165,7 +656,7 @@ class App:
         self.brain = Brain(self.cfg, on_speak=self._speak, on_quit=self.shutdown,
                            on_event=self._on_brain_event)
         self.brain._app = self  # Give brain access to app for plugin commands
-        self.history = history.History()
+        self.history = history.History(recall_enabled=self.cfg.get("lesson_memory_consent") is True)
         self.reminders = reminders.store
         self.reminders.on_fire = self._on_reminder
         self.reminders.start()
@@ -187,6 +678,25 @@ class App:
         """Return the current cursor position, sampled locally for the overlay."""
         if os.name != "nt":
             return None
+        with actions.physical_display_coordinates() as physical:
+            if not physical:
+                return None
+            return self._physical_pointer_position()
+
+    def _physical_pointer_position(self) -> Optional[dict]:
+        # Overlay windows poll independently. Serialize the OS reading and
+        # stroke update so an older sample cannot arrive after a newer one.
+        with self._pointer_sample_lock:
+            sample = self._sample_physical_pointer()
+        if sample is None:
+            return None
+        result, generation = sample
+        if generation is not None:
+            self.clear_visual_annotations()
+            threading.Thread(target=self._bind_scribble_frame, args=(generation,), daemon=True).start()
+        return result
+
+    def _sample_physical_pointer(self):
         try:
             point = wintypes.POINT()
             if not ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
@@ -203,91 +713,115 @@ class App:
             self._pointer_left_down = left_down
             click_id = self._pointer_click_id
 
-        return {"x": int(point.x), "y": int(point.y), "click_id": click_id}
+        x, y = int(point.x), int(point.y)
+        try:
+            key = ctypes.windll.user32.GetAsyncKeyState
+            # Exclude AltGr, which Windows also reports as Ctrl+Alt.
+            chord = self._selection_chord(key)
+            # Ctrl+Alt+F9 is the existing dictation shortcut.
+            escape = bool(key(0x1B) & 0x8000)
+            shortcut = bool(chord and key(0x78) & 0x8000)
+            bounds = actions.display_bounds_at(x, y) if chord else None
+            window = actions.foreground_window_identity() if chord else None
+            stroke = self.scribble.sample((x, y), bounds, chord, escape, window, shortcut)
+            generation = stroke.pop("completed_generation", None)
+        except (AttributeError, OSError):
+            stroke = None
+            generation = None
+        return {"x": x, "y": y, "click_id": click_id, "scribble": stroke}, generation
+
+    @staticmethod
+    def _selection_chord(key):
+        return bool(key(0x11) & 0x8000 and key(0xA4) & 0x8000
+                    and not key(0xA5) & 0x8000 and key(0x20) & 0x8000)
+
+    def _bind_scribble_frame(self, generation):
+        crop = info = None
+        try:
+            def permitted():
+                return (self.cfg.get("screen_context_consent")
+                        and self.cfg.get("companion_live_view_consent")
+                        and self.scribble.valid(generation))
+            selected = self.scribble.selection_for_binding(generation)
+            display = actions.foreground_primary_display()
+            def owned():
+                return (selected and display and selected["bounds"] == tuple(display[1])
+                        and selected["window"] == actions.foreground_window_identity()
+                        and display == actions.foreground_primary_display()
+                        and actions.selected_region_is_owned(selected["window"], selected["region"]))
+            if permitted() and owned():
+                import shell
+                session = shell.live_capture_status(timeout=1.0)
+                if session and session.get("companion_active") and permitted() and owned():
+                    viewport = viewport_guard.stamp(selected["window"], begin=True, authorized=permitted)
+                    if not viewport:
+                        return
+                    frame = shell.capture_primary_once(timeout=4.5)
+                    if frame and permitted() and owned() and viewport_guard.stamp(selected["window"]) == viewport:
+                        candidate = scribble.crop_frame(frame[0], selected, display[1])
+                        candidate_info = screen_grounding.frame_info(frame[0], frame[1], selected["window"], display)
+                        if candidate and candidate_info and permitted() and owned():
+                            candidate_info["viewport"] = viewport
+                            crop, info = candidate, candidate_info
+        except Exception:
+            pass
+        finally:
+            self.scribble.bind_capture(generation, crop, info)
 
     def overlay_capture_status(self) -> dict:
-        """Keep a consented local frame session aligned with the visible companion."""
+        """Report readiness without starting capture or reading pixels."""
+        off = {"state": "off", "active": False, "frame_ready": False,
+               "target": "", "captured_at_ms": ""}
         if not (self.cfg.get("screen_context_consent", False)
                 and self.cfg.get("companion_live_view_consent", False)):
-            with self._live_capture_lock:
-                was_active = bool(self._live_capture_status.get("active"))
-                now = time.monotonic()
-                if was_active or now - self._live_capture_last_stop >= 1.0:
-                    try:
-                        import shell
-                        shell.stop_live_capture()
-                    except Exception:
-                        pass
-                    self._live_capture_last_stop = now
-                if was_active:
-                    audit.log("Stopped local companion screen capture", source="screen")
+            return off
+        with self._live_capture_lock:
+            now = time.monotonic()
+            if now - self._live_capture_last_check >= 1.0:
+                self._live_capture_last_check = now
+                try:
+                    import shell
+                    current = shell.live_capture_status()
+                except Exception:
+                    current = None
                 self._live_capture_status = {
-                    "state": "off", "active": False, "frame_ready": False,
-                    "target": "", "captured_at_ms": "",
+                    **off,
+                    "state": ("unavailable" if current is None else
+                              "ready" if current.get("companion_active") else "off"),
                 }
-                return dict(self._live_capture_status)
+            return dict(self._live_capture_status)
 
-        now = time.monotonic()
-        if now - self._live_capture_last_check >= 1.0:
-            with self._live_capture_lock:
-                now = time.monotonic()
-                if now - self._live_capture_last_check >= 1.0:
-                    self._live_capture_last_check = now
-                    try:
-                        import shell
-                        current = shell.live_capture_status()
-                        if (current is not None and current.get("companion_active")
-                                and not current.get("active")):
-                            shell.start_live_capture()
-                            current = shell.live_capture_status()
-                        if current is None:
-                            self._live_capture_status = {
-                                "state": "unavailable", "active": False,
-                                "frame_ready": False, "target": "",
-                                "captured_at_ms": "",
-                            }
-                        else:
-                            was_active = bool(self._live_capture_status.get("active"))
-                            active = bool(current.get("active"))
-                            ready = active and bool(current.get("frame_ready"))
-                            self._live_capture_status = {
-                                "state": "active" if active else
-                                         "unavailable" if current.get("companion_active") else "off",
-                                "active": active,
-                                "frame_ready": ready,
-                                "target": str(current.get("target") or "Primary display"),
-                                "captured_at_ms": str(current.get("captured_at_ms") or ""),
-                            }
-                            if active and not was_active:
-                                audit.log("Started local companion screen capture",
-                                          self._live_capture_status["target"], source="screen")
-                            elif was_active and not active:
-                                audit.log("Stopped local companion screen capture", source="screen")
-                    except Exception:
-                        self._live_capture_status = {
-                            "state": "unavailable", "active": False,
-                            "frame_ready": False, "target": "",
-                            "captured_at_ms": "",
-                        }
-        return dict(self._live_capture_status)
 
-    def set_visual_annotations(self, items: list[dict], duration_ms: int, anchor=None) -> None:
+    def set_visual_annotations(self, items: list[dict], duration_ms: int, anchor=None,
+                               frame_info=None, signature=None, cancel_event=None, selection=None,
+                               viewport=None, hidden_indices=None) -> dict | None:
         duration_ms = max(1000, min(15000, int(duration_ms)))
         with self._visual_annotations_lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return
             revision = int(self._visual_annotations.get("revision", 0)) + 1
             self._visual_annotations = {
                 "schema_version": VISUAL_SCHEMA_VERSION,
                 "revision": revision,
+                "turn_id": getattr(self, "_speech_turn_id", 0),
                 "items": items,
                 "anchor": anchor, "original": items, "next_check": 0.0,
+                "frame_info": frame_info, "signature": signature,
+                "viewport": viewport, "cancel_event": cancel_event,
+                "selection": selection,
                 "duration_ms": duration_ms,
                 "expires_at": time.monotonic() + duration_ms / 1000,
             }
+            if hidden_indices:
+                self._visual_annotations["visible_indices"] = [
+                    index for index in range(len(items)) if index not in hidden_indices]
+                self._visual_annotations["expires_at"] = time.monotonic() + 120
             if items:
                 self._latest_visual_answer = {
                     "items": items,
                     "expires_at": time.monotonic() + 600,
                 }
+            return self._visual_annotations
 
     def latest_visual_answer(self) -> list[dict]:
         with self._visual_annotations_lock:
@@ -297,47 +831,377 @@ class App:
                 return []
             return list(current.get("items", []))
 
+    def _ensure_speech_sync(self):
+        # App initializes these locks before serving requests. This also
+        # supports isolated tests that construct an App without __init__.
+        if not hasattr(self, "_speech_schedule_lock"):
+            self._speech_schedule_lock = threading.RLock()
+            self._speech_turn_id = 0
+            self._speech_sync_lock = threading.RLock()
+            self._speech_sync = None
+            self._speech_sync_state = None
+        # Some isolated callers construct only the portions of App they need.
+        # Initialize the annotation state before a turn clears it.
+        with self._speech_schedule_lock:
+            if not hasattr(self, "_visual_annotations_lock"):
+                self._visual_annotations_lock = threading.Lock()
+            if not hasattr(self, "_visual_annotations"):
+                self._visual_annotations = {
+                    "schema_version": VISUAL_SCHEMA_VERSION, "revision": 0,
+                    "items": [], "expires_at": 0.0,
+                }
+
+    def _begin_speech_turn(self):
+        self._ensure_speech_sync()
+        with self._speech_schedule_lock:
+            self._close_active_lesson()
+            self._speech_turn_id += 1
+            self.clear_visual_annotations()
+            return self._speech_turn_id
+
+    def _close_active_lesson(self):
+        session = getattr(self, "_active_lesson", None)
+        self._active_lesson = None
+        if session:
+            session.close()
+
+    def _make_lesson_session(self, plan, lesson):
+        def play(index, epoch):
+            speaker = getattr(self, "speaker", None)
+            if speaker is None:
+                return False
+            return speaker.say_segments(
+                [plan.segments[index][0]], lambda _: None,
+                lambda _, success: session.finished(index, epoch, success))
+
+        def halt():
+            speaker = getattr(self, "speaker", None)
+            if speaker is not None:
+                speaker.stop()
+
+        def update(index, epoch, mode):
+            plan.seek(index)
+            if mode == "stop":
+                plan.cancel()
+            elif mode == "done":
+                plan.finish()
+
+        session = lesson_session.LessonSession(len(plan.segments), play, halt, update)
+        session.lesson = lesson
+        session.card_id = None
+        return session
+
+    def card_lesson_progress(self, card_id):
+        self._ensure_speech_sync()
+        with self._speech_schedule_lock:
+            session = getattr(self, "_active_lesson", None)
+            return session.snapshot() if session and session.card_id == card_id else None
+
+    def lesson_control(self, card_id, command, epoch):
+        self._ensure_speech_sync()
+        with self._speech_schedule_lock:
+            session = getattr(self, "_active_lesson", None)
+            if not session or session.card_id != card_id or not visual_notes.get_card(card_id):
+                raise KeyError("Active lesson not found.")
+            if command == "explain":
+                state = session.command("pause", epoch)
+                state["explanation"] = self._lesson_step_explanation(session.lesson, state["index"])
+            else:
+                state = session.command(command, epoch)
+            if state["mode"] == "stop" and self._active_lesson is session:
+                self._active_lesson = None
+            return state
+
+    @staticmethod
+    def _lesson_step_explanation(lesson, index):
+        steps = lesson["steps"]
+        if index < len(steps):
+            step = steps[index]
+            previous = steps[index - 1]["equation"] if index else lesson["expression"]
+            return (f"Step {index + 1}: Start with {previous}. "
+                    f"The next line is {step['equation']}. {step['why']}")
+        return ("Answer: " + lesson["answer"] + "." if index == len(steps)
+                else "Check: " + lesson["check"])
+
+    def _lesson_followup(self, text):
+        # Match only explicit requests about the current step. Ordinary chat
+        # continues through the normal turn path.
+        if not re.fullmatch(
+                r"\s*(?:(?:please\s+)?(?:explain (?:this|the current) step(?: again)?|"
+                r"explain (?:it|that) again|why (?:this|that|does that happen))|"
+                r"burayı anlamadım|(?:bu|şu|mevcut) adımı (?:tekrar )?(?:açıkla|açıklar mısın)|"
+                r"(?:tekrar|yeniden) açıkla(?:r mısın)?|neden (?:böyle|bu şekilde))\s*[.!?]*\s*",
+                text, re.I):
+            return None
+        self._ensure_speech_sync()
+        with self._speech_schedule_lock:
+            session = getattr(self, "_active_lesson", None)
+            if (not session or not session.card_id
+                    or getattr(session, "thread", None) != self.history.current
+                    or not visual_notes.get_card(session.card_id)):
+                return None
+            state = session.snapshot()
+            if state["mode"] == "stop":
+                return None
+            if state["mode"] == "play":
+                state = session.command("pause", state["epoch"])
+            self.speaker.stop()
+            explanation = self._lesson_step_explanation(session.lesson, state["index"])
+            audit.log("Explained a lesson step", source="notes")
+            return explanation
+
+    def _recall_request(self, text, thread):
+        """Return selected lesson data or a title-based clarification."""
+        rows = self.history.lesson_rows(thread)
+        data = lesson_recall.context(rows, thread)
+        with self._paper_lock:
+            pending = getattr(self, "_recall_choice", None)
+            self._recall_choice = None
+        if pending and pending[0] == thread:
+            choice = re.fullmatch(r"\s*([1-6])[.!?]*\s*", text)
+            if choice:
+                index = int(choice.group(1)) - 1
+                allowed = pending[1]
+                selected = next((row for row in data if index < len(allowed)
+                                 and row["id"] == allowed[index]), None)
+                return ([selected] if selected else []), None
+            title = " ".join(text.strip().split()).casefold()
+            matching = [row for row in data if row["id"] in pending[1]
+                        and row["title"].casefold() == title]
+            if len(matching) == 1:
+                return matching, None
+        if not lesson_recall.is_followup(text) or not data:
+            return [], None
+        selected = lesson_recall.select(data, text)
+        if len(selected) == 1:
+            return selected, None
+        with self._paper_lock:
+            self._recall_choice = (thread, [row["id"] for row in selected])
+        choices = "; ".join(f"{i}. {row['title']}" for i, row in enumerate(selected, 1))
+        return [], "Which lesson do you mean? " + choices
+
+    def _lesson_text_control(self, text):
+        """Recognize complete lesson commands only while a card is active."""
+        patterns = {
+            "pause": r"pause|pause lesson|duraklat|dersi duraklat",
+            "play": r"resume|continue|resume lesson|devam et|derse devam et",
+            "back": r"back|previous step|go back|geri dön|önceki adım",
+            "replay": r"replay|replay step|repeat this step|tekrar oynat|bu adımı tekrarla",
+            "stop": r"stop lesson|end lesson|dersi bitir|dersi durdur",
+        }
+        command = next((key for key, pattern in patterns.items()
+                        if re.fullmatch(r"\s*(?:" + pattern + r")[.!?]*\s*", text, re.I)), None)
+        if not command:
+            return None
+        self._ensure_speech_sync()
+        with self._speech_schedule_lock:
+            session = getattr(self, "_active_lesson", None)
+            if (not session or not session.card_id
+                    or getattr(session, "thread", None) != self.history.current
+                    or not visual_notes.get_card(session.card_id)):
+                return None
+            state = session.snapshot()
+            try:
+                state = self.lesson_control(session.card_id, command, state["epoch"])
+            except (KeyError, lesson_session.StaleLesson):
+                return "The lesson has changed. Please try again."
+            audit.log("Controlled a lesson", source="notes")
+            return {"pause": "Lesson paused.", "play": "Lesson resumed.",
+                    "back": "Moved to the previous step.", "replay": "Replaying this step.",
+                    "stop": "Lesson stopped."}[command]
+
+    def _schedule_explanation(self, answer, links, cancel_event, plan=None):
+        """Serialize replacement and enqueue; callbacks never take this lock."""
+        self._ensure_speech_sync()
+        with self._speech_schedule_lock:
+            turn_id = getattr(self._visual_turn, "speech_turn_id", None)
+            if ((turn_id is not None and turn_id != self._speech_turn_id)
+                    or (cancel_event and cancel_event.is_set())):
+                if plan:
+                    plan.cancel()
+                state = getattr(self._visual_turn, "annotation_state", None)
+                if state and self._visual_annotations is state:
+                    self.clear_visual_annotations()
+                return True
+            return self._schedule_explanation_locked(answer, links, cancel_event, plan)
+
+    def _schedule_explanation_locked(self, answer, links, cancel_event, plan):
+        """Advance marks only when the corresponding speech segment starts."""
+        with self._speech_sync_lock:
+            previous = self._speech_sync
+            self._speech_sync = plan
+            was_active = bool(previous and not previous.snapshot()["done"])
+            if previous:
+                previous.cancel()
+            old_state = getattr(self, "_speech_sync_state", None)
+            if was_active and old_state and self._visual_annotations is old_state:
+                self.clear_visual_annotations()
+            self._speech_sync_state = None
+        # Never acquire the speaker lock while holding the presentation lock.
+        if was_active:
+            self.speaker.stop()
+        session = getattr(plan, "lesson_session", None) if plan else None
+        if session:
+            self._active_lesson = session
+            session.command("play", session.snapshot()["epoch"])
+            return True
+        if not plan:
+            self._restore_annotation_visibility()
+            self.speaker.say(answer)
+            return True
+        segments = plan.segments
+        with self._visual_annotations_lock:
+            state = getattr(self._visual_turn, "annotation_state", None)
+            if state is None or state is not self._visual_annotations:
+                state = {}
+            self._speech_sync_state = state or None
+            items = state.get("items", [])
+            linked = {index for _, indices, _ in segments for index in indices}
+            visible = set(range(len(items))) - linked
+            if linked or "visible_indices" in state:
+                state["visible_indices"] = sorted(visible)
+                state["revision"] += 1
+                state["expires_at"] = time.monotonic() + (
+                    120 if linked else state.get("duration_ms", 12000) / 1000)
+
+        def advance(index):
+            if linked:
+                # Recheck the target before displaying each new mark.
+                self.current_visual_annotations()
+            with self._speech_sync_lock:
+                if self._speech_sync is not plan or not plan.advance(index):
+                    return
+                piece, indices, _ = segments[index]
+                with self._visual_annotations_lock:
+                    if self._visual_annotations is state and linked:
+                        visible.update(indices)
+                        state["visible_indices"] = sorted(visible)
+                        state["active_index"] = indices[0] if indices else None
+                        state["segment"] = piece
+                        state["revision"] += 1
+                        state["expires_at"] = time.monotonic() + 120
+                        self.bus.push({"type": "explanation_segment", "text": piece,
+                                       "active_index": state["active_index"]})
+
+        def finish(index, success):
+            if success and index != len(segments) - 1:
+                return
+            with self._speech_sync_lock:
+                if self._speech_sync is not plan or not plan.finish():
+                    return
+                with self._visual_annotations_lock:
+                    if self._visual_annotations is state and linked:
+                        state["visible_indices"] = list(range(len(items)))
+                        state["active_index"] = None
+                        state["segment"] = ""
+                        state["revision"] += 1
+                        state["expires_at"] = time.monotonic() + state.get("duration_ms", 12000) / 1000
+
+        if segments and self.speaker.say_segments([p for p, _, _ in segments], advance, finish):
+            return True
+        finish(-1, False)
+        return True
+
+    def _restore_annotation_visibility(self):
+        with self._visual_annotations_lock:
+            state = getattr(self._visual_turn, "annotation_state", None)
+            if state is self._visual_annotations and "visible_indices" in state:
+                state["visible_indices"] = list(range(len(state.get("items", []))))
+                state["active_index"] = None
+                state["segment"] = ""
+                state["revision"] += 1
+                state["expires_at"] = time.monotonic() + state.get("duration_ms", 12000) / 1000
+
+    def card_speech_progress(self, card_id):
+        with self._paper_lock:
+            plan = getattr(self, "_card_speech", {}).get(card_id)
+        return plan.snapshot() if plan else None
+
+    def discard_paper_card(self, card_id):
+        visual_notes.discard_card(card_id)
+        self._ensure_speech_sync()
+        with self._speech_schedule_lock:
+            session = getattr(self, "_active_lesson", None)
+            if session and session.card_id == card_id:
+                self._close_active_lesson()
+        with self._paper_lock:
+            getattr(self, "_card_speech", {}).pop(card_id, None)
+            cards = getattr(self, "_response_cards", {})
+            for response_id, existing in list(cards.items()):
+                if existing == card_id:
+                    del cards[response_id]
+
+    def cancel_speech_presentation(self):
+        self._ensure_speech_sync()
+        with self._speech_schedule_lock:
+            self._speech_turn_id += 1
+            self._close_active_lesson()
+            with self._speech_sync_lock:
+                plan = self._speech_sync
+                self._speech_sync = None
+                if plan:
+                    plan.cancel()
+                self._speech_sync_state = None
+                self.clear_visual_annotations()
+            self.speaker.stop()
+
     def clear_visual_annotations(self) -> None:
         with self._visual_annotations_lock:
             revision = int(self._visual_annotations.get("revision", 0)) + 1
             self._visual_annotations = {
                 "schema_version": VISUAL_SCHEMA_VERSION, "revision": revision,
+                "turn_id": getattr(self, "_speech_turn_id", 0),
                 "items": [], "expires_at": 0.0,
             }
+
+    def _set_selection_prompt(self, prompt, turn_id, cancel_event):
+        # A delayed answer may never replace the current turn's overlay.
+        with self._speech_schedule_lock:
+            if turn_id != self._speech_turn_id or (cancel_event and cancel_event.is_set()):
+                return
+            with self._visual_annotations_lock:
+                revision = int(self._visual_annotations.get("revision", 0)) + 1
+                self._visual_annotations = {
+                    "schema_version": VISUAL_SCHEMA_VERSION, "revision": revision,
+                    "turn_id": turn_id, "items": [], "selection_prompt": prompt[:1000],
+                    "expires_at": time.monotonic() + 30,
+                }
 
     def current_visual_annotations(self) -> dict:
         with self._visual_annotations_lock:
             tracked = self._visual_annotations
-            now = time.monotonic()
-            anchor = tracked.get("anchor")
-            check = (anchor and tracked["next_check"] <= now < tracked["expires_at"]
-                     and self.cfg.get("companion_live_view_consent") and self.cfg.get("screen_context_consent"))
-            if check:
-                tracked["next_check"] = now + 1
-        if check:
-            import shell
-            import scroll_anchor
-            try:
-                frame = shell.capture_latest_frame(timeout=.4, buffered=True)
-                shift = scroll_anchor.scroll_shift(anchor, frame[0]) if frame else None
-            except (ValueError, OSError):
-                shift = None
-            moved = []
-            for item in tracked["original"] if shift is not None else ():
-                shifted = dict(item)
-                for axis, delta in zip("xy", shift):
-                    for key in (axis, axis+"1", axis+"2"):
-                        if key in shifted:
-                            shifted[key] += delta
-                if all(0 <= shifted[k] <= 1 for k in ("x","x1","x2","y","y1","y2") if k in shifted):
-                    moved.append(shifted)
-            with self._visual_annotations_lock:
-                if self._visual_annotations is tracked and tracked["items"] != moved:
-                    tracked["items"] = moved
-                    tracked["revision"] += 1
+            if (tracked.get("frame_info") and
+                    not (self.cfg.get("companion_live_view_consent")
+                         and self.cfg.get("screen_context_consent"))):
+                self._visual_annotations = {
+                    "schema_version": VISUAL_SCHEMA_VERSION,
+                    "revision": int(tracked.get("revision", 0)) + 1,
+                    "items": [], "expires_at": 0.0,
+                }
+                tracked = self._visual_annotations
+            info = tracked.get("frame_info")
+            if info:
+                selection = tracked.get("selection")
+                if selection:
+                    window = tuple(selection.get("window") or ())
+                    window = window if actions.selected_region_is_owned(window, selection.get("region")) else None
+                    display = actions.selected_window_primary_display(window) if window else None
+                else:
+                    window, display = actions.foreground_window_identity(), actions.foreground_primary_display()
+                # Polling can check window identity without acquiring pixels.
+                if (not window or list(window) != info.get("window") or not display
+                        or display[0] != info.get("display") or list(display[1]) != info.get("bounds")
+                        or (tracked.get("cancel_event") and tracked["cancel_event"].is_set())
+                        or (tracked.get("viewport") is not None
+                            and viewport_guard.stamp(window) != tracked["viewport"])):
+                    self._visual_annotations = {
+                        "schema_version": VISUAL_SCHEMA_VERSION,
+                        "revision": int(tracked.get("revision", 0)) + 1,
+                        "items": [], "expires_at": 0.0, "invalidated": True,
+                    }
         with self._visual_annotations_lock:
             current = self._visual_annotations
-            if (current.get("items") or current.get("anchor")) and current.get("expires_at", 0.0) <= time.monotonic():
+            if (current.get("items") or current.get("anchor") or current.get("selection_prompt")) and current.get("expires_at", 0.0) <= time.monotonic():
                 revision = int(current.get("revision", 0)) + 1
                 self._visual_annotations = {
                     "schema_version": VISUAL_SCHEMA_VERSION, "revision": revision,
@@ -347,9 +1211,15 @@ class App:
             return {
                 "schema_version": int(current.get("schema_version", 0)),
                 "revision": int(current.get("revision", 0)),
+                "turn_id": current.get("turn_id", getattr(self, "_speech_turn_id", 0)),
+                "selection_prompt": current.get("selection_prompt", ""),
                 "items": list(current.get("items", [])),
                 "duration_ms": int(current.get("duration_ms", 0)),
                 "active_index": current.get("active_index"),
+                "visible_indices": current.get("visible_indices"),
+                "segment": current.get("segment", ""),
+                "invalidated": bool(current.get("invalidated")),
+                "frame": current.get("frame_info"),
             }
 
     # -- events ---------------------------------------------------------- #
@@ -368,15 +1238,37 @@ class App:
                 "active": bool(event.get("active")),
                 "remote": bool(event.get("remote")),
             }
+        if event.get("type") == "math_lesson":
+            lesson = math_teaching.validate_lesson(event.get("lesson"))
+            if lesson:
+                self._visual_turn.card_items = _math_card_items(lesson)
+            return
         if event.get("type") == "visual_annotations":
             event = dict(event)
             anchor = event.pop("_local_anchor", None)
+            viewport = event.pop("_viewport", None)
+            frame_info = event.pop("_frame_info", None)
+            signature = event.pop("_frame_signature", None)
+            selection = event.pop("_selection", None)
+            cancel_event = event.pop("_cancel_event", None)
+            if cancel_event is not None and cancel_event.is_set():
+                return
             items = event.get("items")
             if isinstance(items, list):
                 clean = [{k: v for k, v in item.items() if k != "explanation"} for item in items]
-                self._visual_turn.links = [(item.get("explanation", ""), index)
-                                           for index, item in enumerate(items) if item.get("explanation")]
-                self.set_visual_annotations(clean, event.get("duration_ms", 12000), anchor)
+                self._ensure_speech_sync()
+                with self._speech_schedule_lock:
+                    turn_id = getattr(self._visual_turn, "speech_turn_id", None)
+                    if turn_id is not None and turn_id != self._speech_turn_id:
+                        return
+                    self._visual_turn.links = [(item.get("explanation", ""), index)
+                                               for index, item in enumerate(items) if item.get("explanation")]
+                    self._visual_turn.card_items = [item for item in clean
+                                                    if item.get("kind") in {"equation", "graph", "geometry"}]
+                    self._visual_turn.annotation_state = self.set_visual_annotations(
+                        clean, event.get("duration_ms", 12000), anchor,
+                        frame_info, signature, cancel_event, selection, viewport,
+                        hidden_indices={index for _, index in self._visual_turn.links})
         self.bus.push(event)
 
     def _start_wake_word(self) -> None:
@@ -444,52 +1336,338 @@ class App:
             if cancel_event.is_set():
                 return ""
             self._active_turns.add(cancel_event)
+        selection = self.scribble.claim() if source == "companion" else None
         try:
-            return self._reply_turn(user_text, source, cancel_event)
+            return self._reply_turn(user_text, source, cancel_event, selection)
         finally:
+            self.scribble.finish(selection)
             with self._turns_lock:
                 self._active_turns.discard(cancel_event)
 
-    def _reply_turn(self, user_text: str, source: str, cancel_event: threading.Event) -> str:
+    def present_card(self, title: str, body: str, items=None, strokes=None, note_id="", *, thread=None,
+                     response_id=None, turn=None) -> bool:
+        """Open a transient native card. Its data stays in memory until explicitly saved."""
+        if thread and thread != getattr(getattr(self, "history", None), "current", None):
+            return False
+        card = visual_notes.create_card(title, body, items, strokes, note_id, thread=thread,
+                                         response_id=response_id, turn=turn)
+        plan = getattr(getattr(self, "_visual_turn", None), "speech_plan", None)
+        if plan and items:
+            with self._paper_lock:
+                if not hasattr(self, "_card_speech"):
+                    self._card_speech = {}
+                self._card_speech[card["id"]] = plan
+                session = getattr(plan, "lesson_session", None)
+                if session:
+                    session.card_id = card["id"]
+                while len(self._card_speech) > 128:
+                    del self._card_speech[next(iter(self._card_speech))]
+        if desktop_shell.request("card-open-" + card["id"]):
+            if response_id:
+                with self._paper_lock:
+                    if not hasattr(self, "_response_cards"):
+                        self._response_cards = {}
+                    self._response_cards[response_id] = card["id"]
+                    while len(self._response_cards) > 128:
+                        del self._response_cards[next(iter(self._response_cards))]
+            audit.log("Opened a desktop paper card", source="notes")
+            return True
+        visual_notes.discard_card(card["id"])
+        with self._paper_lock:
+            getattr(self, "_card_speech", {}).pop(card["id"], None)
+        return False
+
+    def open_response_card(self, response_id):
+        """Reuse a live card for this chat, or create one from the retained answer."""
+        with self._paper_lock:
+            response = self._paper_answers.get(response_id) if isinstance(response_id, str) else None
+            card_id = getattr(self, "_response_cards", {}).get(response_id) if response else None
+        if not response or not response[0] or response[0] != self.history.current:
+            return None
+        thread, answer = response
+        card = visual_notes.get_card(card_id) if card_id else None
+        if card and card.get("thread") == thread:
+            if desktop_shell.request("card-open-" + card_id):
+                audit.log("Opened a desktop paper card", source="notes")
+                return True
+            return False
+        return self.present_card(**answer, thread=thread, response_id=response_id)
+
+    def recalled_visual_note(self, thread):
+        """Resolve only a live saved note in the currently selected chat."""
+        with self._recall_lock, self.history._lock:
+            if not thread or thread != self.history.current:
+                return None
+            # Resolve the ID before loading note content, then check its existence.
+            chat = self.history.get(thread)
+            note_id = chat.get("recall_note") if chat else None
+            if not self.history.recalled_note(thread, {note_id} if note_id else set()):
+                return None
+            note = visual_notes.get_note(note_id)
+            if not note:
+                self.history.forget_note(note_id)
+            return note
+
+    def save_visual_note(self, body):
+        """Save a note and optionally link a user-reviewed card to its own chat."""
+        with self._recall_lock, self.history._lock:
+            remember = body.get("remember_lesson") is True
+            card = visual_notes.get_card(body.get("card_id"))
+            if remember:
+                if (not self.history.recall_enabled or not card or not card.get("thread")
+                        or card["thread"] != self.history.current
+                        or (card.get("note_id") or "") != (body.get("id") or "")):
+                    raise ValueError("This card cannot be linked to the current chat.")
+            note = visual_notes.save_note(
+                str(body.get("id", "")), body.get("title", ""), body.get("strokes"),
+                body.get("visual_items"), body.get("body"),
+            )
+            if card:
+                visual_notes.bind_card_note(card["id"], body.get("id") or "", note["id"])
+            if remember:
+                try:
+                    note["lesson_linked"] = self.history.remember_note(card["thread"], note["id"])
+                except OSError:
+                    note["lesson_linked"] = False
+                if note["lesson_linked"]:
+                    self._saved_note_suggestion(card, note["id"])
+            return note
+
+    def delete_visual_note(self, note_id):
+        with self._recall_lock:
+            removed = visual_notes.delete_note(note_id)
+            if removed:
+                self.history.forget_note(note_id)
+            return removed
+
+    def _suggestion_busy(self):
+        brain = self.brain
+        return (getattr(brain, "pending", None) is not None
+                    or getattr(brain, "_model_proposal", None) is not None
+                    or getattr(brain, "_focus_pending", None) is not None
+                    or getattr(self, "_dictating", False)
+                    or getattr(getattr(self, "ui_action_drafts", None), "_draft", None) is not None
+                    or (getattr(self, "file_review_drafts", None) is not None
+                        and self.file_review_drafts.has_pending())
+                    or (getattr(self, "desktop_actions", None) is not None
+                        and self.desktop_actions.has_pending())
+                    or (getattr(self, "desktop_plan_drafts", None) is not None
+                        and self.desktop_plan_drafts.has_pending())
+                    or (getattr(self, "desktop_tasks", None) is not None
+                        and self.desktop_tasks.status()["state"] in {"running", "stopping"}))
+
+    def _saved_note_suggestion(self, card, note_id):
+        """Offer only the explicitly linked lesson from the current response."""
+        if (not card or not card.get("response_id") or type(card.get("turn")) is not int
+                or not any(item.get("kind") == "math_lesson" for item in card.get("visual_items", []))):
+            return
+        with self._speech_schedule_lock:
+            response = self._paper_answers.get(card["response_id"])
+            if (card.get("thread") != self.history.current or not response
+                    or response[0] != card["thread"] or not self.history.recall_enabled):
+                return
+            if self._suggestions.reserve_save(self.cfg.get("suggest_next") is True,
+                                               card["turn"], self._suggestion_busy()):
+                self.bus.push({"type": "suggestion", "turn": card["turn"], "thread": card["thread"],
+                               "kind": "saved_note", "response_id": card["response_id"], "note_id": note_id})
+
+    def _suggestion_completed(self, thread, turn, response_id, kind, cancel_event, speech_turn=None):
+        """Publish an optional action only for the still-current completed turn."""
+        if (not thread or not response_id or kind != "lesson"
+                or getattr(self, "cfg", {}).get("suggest_next") is not True):
+            return
+        with self._speech_schedule_lock:
+            if ((cancel_event and cancel_event.is_set())
+                    or (speech_turn is not None and speech_turn != self._speech_turn_id)
+                    or thread != self.history.current):
+                return
+            busy = self._suggestion_busy()
+            if self._suggestions.reserve(self.cfg.get("suggest_next") is True, turn, busy):
+                self.bus.push({"type": "suggestion", "turn": turn, "thread": thread,
+                               "kind": kind, "response_id": response_id})
+
+    def _reply_turn(self, user_text: str, source: str, cancel_event: threading.Event, selection=None) -> str:
         if cancel_event and cancel_event.is_set():
             return ""
+        suggestions = getattr(self, "_suggestions", None)
+        suggestion_turn = suggestions.begin() if suggestions else None
+        # A real history store creates a chat on first use. In partial callers
+        # without a known identity, ordinary replies still work and recall is off.
+        store = getattr(self, "history", None)
+        thread = store.current_chat()["id"] if isinstance(store, history.History) else getattr(store, "current", None)
+        thread = thread if isinstance(thread, str) and thread else None
+        thread_args = {"thread": thread} if thread else {}
+        followup = self._lesson_followup(user_text) if source in {"chat", "companion"} else None
+        controlled = (self._lesson_text_control(user_text)
+                      if not followup and source in {"chat", "companion"} else None)
+        recall, clarification = (self._recall_request(user_text, thread)
+                                 if thread and not followup and not controlled and source in {"chat", "companion"}
+                                 else ([], None))
+        if recall or clarification:
+            audit.log("Revisited a lesson", source="notes")
+        if followup or controlled or clarification:
+            result = followup or controlled or clarification
+            for role, text in (("user", user_text), ("assistant", result)):
+                self.bus.push({"type": "message", "role": role, "text": text,
+                               "turn": suggestion_turn, "thread": thread})
+                self.history.append(role, text, **thread_args)
+            self.bus.push({"type": "history", "chats": self.history.list_chats()})
+            if (followup or clarification) and (not cancel_event or not cancel_event.is_set()):
+                self.speaker.say(result)
+            return result
+        # Local math and other server-side routes can bypass Brain.handle.
+        # An unrelated turn must also invalidate a pending screen choice.
+        if not focus_question.choice_number(user_text):
+            self.brain.clear_focus_question()
+        self._visual_turn.speech_turn_id = self._begin_speech_turn()
         self._visual_turn.links = []
-        self.bus.push({"type": "message", "role": "user", "text": user_text})
-        self.history.append("user", user_text)
+        self._visual_turn.card_items = []
+        self._visual_turn.speech_plan = None
+        self._visual_turn.annotation_state = None
+        self.bus.push({"type": "message", "role": "user", "text": user_text,
+                       "turn": suggestion_turn, "thread": thread})
+        self.history.append("user", user_text, **thread_args)
         self.push_state("thinking")
+        paper_request = None
+        recallable = False
         try:
-            answer = self.brain.handle(
-                user_text,
-                allow_screen_capture=source in {"chat", "companion"},
-                source=source,
-                cancel_event=cancel_event,
-            )
+            selection_args = {"selection": selection} if selection and selection_applies(user_text) else {}
+            if (source == "companion" and selection_applies(user_text) and not selection
+                    and (scribble.refers_to_selection(user_text)
+                         or re.search(r"^\s*bu\s+(?:ne|nedir|neden|nasıl)\b", user_text, re.I))):
+                selection_args = {"selection": {"status": "invalid"}}
+            graph_dimension = graph_mode(user_text) if source in {"companion", "chat"} else None
+            local_math = (source in {"companion", "chat"} and not recall and not selection_args
+                          and not current_screen_request(user_text))
+            geometry = geometry_steps.solve_lesson(user_text) if local_math else None
+            paper_request = re.fullmatch(
+                r"\s*(?:show (?:that|this|your (?:last|previous) answer) (?:on (?:a |the )?(?:paper|card)|as (?:a )?(?:paper|card))"
+                r"|(?:make|create|show) (?:a |the )?(?:paper card|note card)(?: (?:from|of) (?:that|this|your last answer))?"
+                r"|(?:bunu|son yanıtını) (?:kâğıda|kağıda|nota) (?:yaz|dök))\s*[.!?]*\s*", user_text, re.I)
+            if recall:
+                answer = self.brain.handle(user_text, allow_screen_capture=False, source=source,
+                                           cancel_event=cancel_event, lesson_context=recall, **thread_args)
+            elif paper_request:
+                with self._paper_lock:
+                    previous = self._paper_answer if self._paper_thread == thread else None
+                if not previous:
+                    answer = "There is no recent answer to put on paper yet."
+                else:
+                    try:
+                        opened = self.present_card(**previous, thread=thread)
+                    except ValueError:
+                        opened = False
+                    answer = "Opened the paper card." if opened else "I could not open the paper card."
+            elif geometry:
+                lesson, item = geometry
+                lesson = teaching_profile.present(lesson, getattr(self, "cfg", {}).get("teaching_v1"))
+                answer = math_teaching.lesson_text(lesson)
+                self._visual_turn.card_items = [item, lesson]
+                recallable = True
+            elif source in {"companion", "chat"} and drawing_mode(user_text) == "invalid":
+                answer = "Please describe the subject in words without including code, links or file paths."
+            elif graph_dimension == "3d":
+                answer = "A 3D graph is not supported yet. I can draw a 2D graph if you provide a function of x."
+            elif graph_dimension == "2d":
+                answer, graphs = generate_paper_graph(self.brain.llm, user_text, cancel_event)
+                self._visual_turn.card_items = graphs
+                recallable = True
+            elif source in {"companion", "chat"} and drawing_mode(user_text) == "3d":
+                answer, scenes = generate_paper_scene(self.brain.llm, user_text, cancel_event)
+                self._visual_turn.card_items = scenes
+                recallable = True
+            elif source in {"companion", "chat"} and drawing_mode(user_text) == "2d":
+                answer, diagrams = generate_paper_diagram(self.brain.llm, user_text, cancel_event)
+                self._visual_turn.card_items = diagrams
+                recallable = True
+            elif local_math and (lesson := math_teaching.solve_request(user_text)):
+                lesson = teaching_profile.present(lesson, getattr(self, "cfg", {}).get("teaching_v1"))
+                answer = math_teaching.lesson_text(lesson)
+                self._visual_turn.card_items = _math_card_items(lesson)
+                recallable = True
+            elif local_math and math_teaching.is_math_attempt(user_text):
+                answer = ("Please send one complete arithmetic expression or linear or quadratic "
+                          "equation in x. I could not solve this input safely.")
+            else:
+                answer = self.brain.handle(
+                    user_text,
+                    allow_screen_capture=source in {"chat", "companion"},
+                    source=source,
+                    cancel_event=cancel_event,
+                    **selection_args,
+                    **({"lesson_context": recall} if recall else {}),
+                    **thread_args,
+                )
         except Exception:
             traceback.print_exc()
             answer = "Something went wrong on my side, but I'm still here."
-        if cancel_event and cancel_event.is_set():
+        if (cancel_event and cancel_event.is_set()) or (thread and self.history.current != thread):
             return ""
-        self.bus.push({"type": "message", "role": "assistant", "text": answer})
-        self.history.append("assistant", answer)
-        self.bus.push({"type": "history", "chats": self.history.list_chats()})
+        if (source == "companion" and isinstance(answer, str)
+                and answer.startswith("I found multiple questions. Choose one by number:")):
+            self._set_selection_prompt(answer, self._visual_turn.speech_turn_id, cancel_event)
         links = list(self._visual_turn.links)
-        with self._visual_annotations_lock:
-            visual_items = self._visual_annotations.get("items")
-        def highlight_piece(piece: str) -> None:
-            matches = [index for phrase, index in links if phrase in piece]
-            with self._visual_annotations_lock:
-                current = self._visual_annotations
-                if current.get("items") is visual_items and current.get("expires_at", 0) > time.monotonic():
-                    active = matches[0] if matches else None
-                    if current.get("active_index") != active:
-                        current["active_index"] = active
-                        current["revision"] += 1
+        card_items = list(self._visual_turn.card_items)
+        has_scene = any(item.get("kind") in {"scene2d", "scene3d"} for item in card_items)
+        lesson = next((item for item in card_items if item.get("kind") == "math_lesson"), None)
+        segments = (_math_segments(lesson) if lesson else
+                    _explanation_segments(answer, links) if links or has_scene else [])
+        if has_scene and not lesson:
+            segments = speech_sync.split_scene_segments(segments, card_items)
+        plan = (speech_sync.SpeechPresentation(segments, card_items, cancel_event)
+                if segments and (links or has_scene or lesson) else None)
+        if plan and lesson:
+            plan.lesson_session = self._make_lesson_session(plan, lesson)
+            plan.lesson_session.thread = thread
+        self._visual_turn.speech_plan = plan
+        response_id = None
+        if not paper_request:
+            card_items = list(getattr(self._visual_turn, "card_items", []))
+            if isinstance(answer, str) and answer.strip():
+                with self._paper_lock:
+                    self._paper_answer = {"title": "Math notebook" if lesson else "Helpie answer",
+                                          "body": "" if lesson else answer[:8000], "items": card_items}
+                    self._paper_thread = thread
+                    response_id = uuid.uuid4().hex
+                    self._paper_answers[response_id] = (thread, self._paper_answer)
+                    if len(self._paper_answers) > 128:
+                        del self._paper_answers[next(iter(self._paper_answers))]
+            # A note dictated or typed to the companion also gets its own paper.
+            note = re.fullmatch(r"\s*(?:take a note|make a note|note that|add a note|not al)[:\s]+(.+)",
+                                user_text, re.I | re.S)
+            if source == "companion" and note and answer == "Saved to your notes.":
+                try:
+                    self.present_card("Note", note.group(1).strip()[:8000], thread=thread)
+                except ValueError:
+                    pass
+            elif (source in {"companion", "chat"} and card_items and (
+                    any(item.get("kind") in {"scene2d", "scene3d", "graph", "math_lesson"} for item in card_items)
+                    or (source == "companion" and (standalone_graph_request(user_text) or re.search(
+                    r"\b(?:draw|plot|generate|create|make)\b.*\b(?:graph|equation|formula|geometry|diagram)\b"
+                    r"|\b(?:grafik|denklem|geometri|formül)\w*.*\b(?:çiz|oluştur|yaz)\b", user_text, re.I))))):
+                try:
+                    self.present_card("Math notebook" if lesson else "Helpie visual answer",
+                                      "" if lesson else answer[:8000], card_items, thread=thread,
+                                      response_id=response_id, turn=suggestion_turn if lesson else None)
+                except ValueError:
+                    pass
+        self.bus.push({"type": "message", "role": "assistant", "text": answer, "response_id": response_id,
+                       "turn": suggestion_turn, "thread": thread})
+        lesson_meta = None
+        if recallable and card_items and response_id:
+            title = lesson.get("expression", "") if lesson else user_text
+            lesson_meta = {"id": response_id, "title": title or "Lesson"}
+        self.history.append("assistant", answer, **({"lesson": lesson_meta, **thread_args} if thread else {}))
+        self.bus.push({"type": "history", "chats": self.history.list_chats()})
+        if source in {"chat", "companion"} and lesson and response_id:
+            self._suggestion_completed(thread, suggestion_turn, response_id, "lesson", cancel_event,
+                                       self._visual_turn.speech_turn_id)
         if cancel_event:
             with self._voice_turn_guard:
                 if not cancel_event.is_set():
-                    self.speaker.say(answer, on_piece=highlight_piece if links else None)
+                    self._schedule_explanation(answer, links, cancel_event, plan)
         else:
-            self.speaker.say(answer, on_piece=highlight_piece if links else None)
+            self._schedule_explanation(answer, links, cancel_event, plan)
         return answer
 
     def _on_reminder(self, item: dict) -> None:
@@ -528,6 +1706,15 @@ class App:
             return
         try:
             self._listening = True
+            self._dictating = reason == "dictation"
+            target = None
+            if reason == "dictation":
+                try:
+                    target = self.brain.dictation.capture()
+                except Exception:
+                    self.push_state("idle")
+                    self.bus.push({"type": "error", "text": "Focus a supported editable text field to dictate."})
+                    return
             self._turn = 0
             while not self._closing:
                 self.push_state("listening")
@@ -597,6 +1784,13 @@ class App:
 
                 self._cloud_voice_active = False
                 self.bus.push({"type": "cloud_voice", "active": False})
+                if reason == "dictation":
+                    try:
+                        result = self.brain.dictation.insert(target, text, cancel_event)
+                    except Exception:
+                        result = "I could not insert the dictation into that field."
+                    self.bus.push({"type": "hint", "text": result})
+                    break
                 self.bus.push({"type": "heard", "text": text})
                 self._listening = False
                 self.reply(text, source="chat" if reason == "chat" else "companion",
@@ -615,6 +1809,7 @@ class App:
             self._listening = False
             self.push_state("idle")
         finally:
+            self._dictating = False
             self._voice_level = 0.0
             self._listening = False
             self._cloud_voice_active = False
@@ -639,13 +1834,16 @@ class App:
         threading.Thread(target=run_turn, daemon=True, name="helpie-listen").start()
         return True
 
-    def start_push_to_talk(self) -> None:
+    def start_push_to_talk(self, still_held=None) -> None:
         """Start one microphone turn that ends when Space is released."""
         with self._push_to_talk_guard:
             if not self._push_to_talk_stop.is_set() or self._listen_lock.locked():
                 return
             self._push_to_talk_stop.clear()
             audit.log("Started push-to-talk voice input", source="voice")
+            if still_held is not None and not still_held():
+                self._push_to_talk_stop.set()
+                return
             if not self.listen_async("push_to_talk"):
                 self._push_to_talk_stop.set()
 
@@ -660,9 +1858,10 @@ class App:
             if self._voice_cancel is not None:
                 self._voice_cancel.set()
         self.stop_push_to_talk()
-        self.speaker.stop()
+        self.cancel_speech_presentation()
 
     def cancel_turns(self) -> None:
+        viewport_guard.stop()
         with self._turns_lock:
             for cancel in self._active_turns:
                 cancel.set()
@@ -672,6 +1871,7 @@ class App:
         safe = {k: v for k, v in self.cfg.items()
                 if k not in ("api_key", "openai_key", "wake_word_access_key", "groq_speech_key")
                 and k not in ("api_key_enc", "openai_key_enc", "wake_word_access_key_enc", "groq_speech_key_enc")}
+        safe["teaching_v1"] = teaching_profile.normalize(self.cfg.get("teaching_v1"))
         safe["has_key"] = bool(self.cfg.get("api_key"))
         safe["key_hint"] = ("•" * 6 + self.cfg["api_key"][-4:]) if self.cfg.get("api_key") else ""
         # Ollama settings
@@ -704,9 +1904,9 @@ class App:
             raise ValueError("Unknown credential")
         previous_cfg = dict(self.cfg)
         self.cfg = dict(self.cfg)
-        allowed = {"user_name", "provider", "api_key", "model", "voice", "rate", "volume",
+        allowed = {"teaching_v1", "user_name", "provider", "api_key", "model", "voice", "rate", "volume",
                    "mic_index", "language", "cloud_speech_consent", "groq_speech_consent", "groq_speech_key", "cloud_tts_consent",
-                   "screen_context_consent", "companion_live_view_consent",
+                   "screen_context_consent", "companion_live_view_consent", "lesson_memory_consent", "suggest_next",
                    "screen_capture_target", "screen_capture_target_id",
                    "screen_capture_region",
                    "wake_word", "wake_word_access_key",
@@ -715,6 +1915,10 @@ class App:
                    "theme", "ollama_url", "ollama_model", "openai_url", "openai_key", "openai_model"}
         for key, value in (patch or {}).items():
             if key in allowed:
+                if key == "teaching_v1":
+                    if not isinstance(value, dict):
+                        continue
+                    value = teaching_profile.normalize(value)
                 # Empty password inputs mean "keep the saved credential".
                 if key in {"api_key", "openai_key", "wake_word_access_key", "groq_speech_key"} and not value:
                     continue
@@ -724,7 +1928,7 @@ class App:
                     continue
                 if key == "groq_speech_key" and (not isinstance(value, str) or len(value) > 512):
                     continue
-                if key in {"screen_context_consent", "companion_live_view_consent",
+                if key in {"screen_context_consent", "companion_live_view_consent", "lesson_memory_consent", "suggest_next",
                            "cloud_speech_consent", "groq_speech_consent", "cloud_tts_consent"}:
                     if not isinstance(value, bool):
                         continue
@@ -763,6 +1967,8 @@ class App:
         # consent. Never persist it enabled after the broader permission is off.
         if not self.cfg.get("screen_context_consent", False):
             self.cfg["companion_live_view_consent"] = False
+        if not (self.cfg.get("screen_context_consent") and self.cfg.get("companion_live_view_consent")):
+            viewport_guard.stop()
         if isinstance(patch, dict) and "autostart" in patch:
             autostart.set_enabled(bool(patch.get("autostart")))
         try:
@@ -770,6 +1976,15 @@ class App:
         except Exception:
             self.cfg = previous_cfg
             raise
+        if previous_cfg.get("lesson_memory_consent") != self.cfg.get("lesson_memory_consent"):
+            try:
+                with self._recall_lock:
+                    self.history.set_recall_enabled(self.cfg.get("lesson_memory_consent") is True)
+            except OSError as exc:
+                if self.cfg.get("lesson_memory_consent") is True:
+                    self.cfg = previous_cfg
+                    config.save(self.cfg)
+                raise RuntimeError("Could not update saved lesson links.") from exc
         actions.set_background_mode(bool(self.cfg.get("background_apps", True)))
         actions.set_screen_context_consent(bool(self.cfg.get("screen_context_consent", False)))
         actions.set_screen_capture_target(
@@ -803,8 +2018,17 @@ class App:
             self._stop_wake_word()
             self._start_wake_word()
         self.brain.refresh(self.cfg)
-        self.speaker.update(self.cfg.get("voice"), self.cfg.get("rate"), self.cfg.get("volume"),
-                            cloud_consent=bool(self.cfg.get("cloud_tts_consent", False)))
+        self._ensure_speech_sync()
+        with self._speech_schedule_lock:
+            cloud_consent = bool(self.cfg.get("cloud_tts_consent", False))
+            if self.speaker.cloud_consent is True and not cloud_consent:
+                self.cancel_speech_presentation()
+            self.speaker.update(self.cfg.get("voice"), self.cfg.get("rate"), self.cfg.get("volume"),
+                                cloud_consent=cloud_consent)
+        if previous_cfg.get("suggest_next", False) != self.cfg.get("suggest_next", False):
+            audit.log("Changed next-step suggestion setting", source="settings")
+        if teaching_profile.normalize(previous_cfg.get("teaching_v1")) != teaching_profile.normalize(self.cfg.get("teaching_v1")):
+            audit.log("Changed learning preferences", source="settings")
         if broadcast:
             self.bus.push({"type": "settings", "value": self.public_cfg()})
         return self.public_cfg()
@@ -812,17 +2036,20 @@ class App:
     # -- lifecycle ------------------------------------------------------- #
     def shutdown(self) -> None:
         self._closing = True
+        viewport_guard.stop()
+        self.scribble.cancel()
         self.cancel_voice()
         self.recycle_broker.cancel()
         self.ui_action_drafts.cancel()
+        self.desktop_plan_drafts.cancel()
+        self.desktop_tasks.cancel_all()
+        self.desktop_actions.cancel()
         self.window_selections.clear()
-        if self._live_capture_status.get("active"):
-            try:
-                import shell
-                shell.stop_live_capture()
-            except Exception:
-                pass
-            audit.log("Stopped local companion screen capture", source="screen")
+        try:
+            import shell
+            shell.stop_live_capture()
+        except Exception:
+            pass
         try:
             self.speaker.close()
         except Exception:
@@ -1026,8 +2253,33 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, ValueError):
                     self._json({"error": "visual notes could not be read"}, 500)
                 return
+            if path == "/api/recall":
+                thread = parse_qs(urlparse(self.path).query).get("thread", [""])[0]
+                try:
+                    note = app.recalled_visual_note(thread)
+                    self._json({"thread": thread, "note": {"id": note["id"], "title": note["title"]} if note else None})
+                except (OSError, ValueError):
+                    self._json({"error": "Recall could not be read."}, 500)
+                return
             if path == "/api/visual-notes/current":
                 self._json({"items": app.latest_visual_answer()})
+                return
+            if path.startswith("/api/note-cards/") and path.endswith("/progress"):
+                card_id = path.split("/")[-2]
+                if not visual_notes.get_card(card_id):
+                    self._json({"error": "Paper card not found."}, 404)
+                    return
+                self._json({"progress": app.card_speech_progress(card_id),
+                            "lesson": app.card_lesson_progress(card_id)})
+                return
+            if path.startswith("/api/note-cards/"):
+                card = visual_notes.get_card(path.rsplit("/", 1)[-1])
+                self._json({"card": card, "progress": app.card_speech_progress(card["id"]),
+                            "teaching_v1": teaching_profile.normalize(getattr(app, "cfg", {}).get("teaching_v1")),
+                            "can_remember": bool(app.history.recall_enabled and card.get("thread")
+                                                 and card["thread"] == app.history.current),
+                            "lesson": app.card_lesson_progress(card["id"])} if card else {"error": "Paper card not found."},
+                           200 if card else 404)
                 return
             if path.startswith("/api/visual-notes/"):
                 note_id = path.rsplit("/", 1)[-1]
@@ -1103,6 +2355,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         path = parsed.path
+        if path.startswith("/api/note-cards/native-closed/"):
+            tokens = self.headers.get_all("X-Helpie-Control-Token", [])
+            expected = os.environ.get("HELPIE_CONTROL_TOKEN", "")
+            card_id = path.rsplit("/", 1)[-1]
+            if (len(tokens) != 1 or not expected or not hmac.compare_digest(tokens[0].encode("utf-8"), expected.encode("utf-8"))
+                    or not re.fullmatch(r"[0-9a-f]{32}", card_id)):
+                self._json({"error": "unauthorized"}, 403)
+                return
+            self.app.discard_paper_card(card_id)
+            self._json({"ok": True})
+            return
         if not self._authorized_api():
             return
         try:
@@ -1116,6 +2379,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "invalid request body"}, 400)
             return
         app = self.app
+
+        if path == "/api/lesson/control":
+            card_id, epoch, command = body.get("card_id"), body.get("epoch"), body.get("command")
+            if (set(body) != {"card_id", "epoch", "command"}
+                    or not isinstance(card_id, str) or not re.fullmatch(r"[0-9a-f]{32}", card_id)
+                    or type(epoch) is not int or epoch < 0
+                    or not isinstance(command, str)
+                    or command not in lesson_session.LessonSession.COMMANDS | {"explain"}):
+                self._json({"error": "Invalid lesson control."}, 400)
+                return
+            try:
+                state = app.lesson_control(card_id, command, epoch)
+            except lesson_session.StaleLesson:
+                self._json({"error": "Lesson has changed."}, 409)
+                return
+            except KeyError:
+                self._json({"error": "Active lesson not found."}, 404)
+                return
+            audit.log("Controlled a lesson", source="notes")
+            self._json({"lesson": state})
+            return
 
         if path in ("/api/file-review/confirm-review", "/api/file-review/cancel-review"):
             if path.endswith("/cancel-review"):
@@ -1193,10 +2477,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
             return
         if path == "/api/stop":
+            app.scribble.cancel()
             app.cancel_turns()
             app.cancel_voice()
             app.recycle_broker.cancel()
             app.ui_action_drafts.cancel()
+            if getattr(app, "desktop_plan_drafts", None):
+                app.desktop_plan_drafts.cancel()
+            if getattr(app, "desktop_tasks", None):
+                app.desktop_tasks.cancel_all()
+            app.desktop_actions.cancel()
             app.window_selections.clear()
             app.brain.cancel_model_proposal()
             app.brain.pending = None
@@ -1250,10 +2540,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/overlay/hide":
             import shell
 
+            app.scribble.cancel()
             app.cancel_turns()
             app.cancel_voice()
             app.recycle_broker.cancel()
             app.ui_action_drafts.cancel()
+            if getattr(app, "desktop_plan_drafts", None):
+                app.desktop_plan_drafts.cancel()
+            if getattr(app, "desktop_tasks", None):
+                app.desktop_tasks.cancel_all()
+            app.desktop_actions.cancel()
             app.window_selections.clear()
             app.brain.cancel_model_proposal()
             app.brain.pending = None
@@ -1295,12 +2591,74 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/notes/clear":
             self._json({"error": "Ask Helpie to clear notes in chat, then confirm the request."}, 403)
             return
+        if path in {"/api/recall/reopen", "/api/recall/forget"}:
+            thread, note_id = body.get("thread"), body.get("note_id")
+            try:
+                with app._recall_lock, app.history._lock:
+                    note = app.recalled_visual_note(thread)
+                    if not note or note["id"] != note_id:
+                        self._json({"error": "This chat's saved lesson is unavailable."}, 404)
+                        return
+                    if path.endswith("/forget"):
+                        app.history.forget_thread_note(thread)
+                        audit.log("Forgot a chat lesson link", source="notes")
+                        app.bus.push({"type": "recall"})
+                        self._json({"ok": True})
+                    else:
+                        opened = app.present_card(note["title"], note.get("body", ""),
+                                                  note["visual_items"], note["strokes"], note["id"], thread=thread)
+                        if opened:
+                            audit.log("Reopened a chat lesson", source="notes")
+                        self._json({"ok": opened}, 200 if opened else 503)
+            except (OSError, ValueError):
+                self._json({"error": "Recall could not be opened."}, 500)
+            return
+        if path == "/api/note-cards/open":
+            try:
+                note_id = body.get("note_id")
+                if body.get("latest") is True:
+                    with app._paper_lock:
+                        latest = (app._paper_answer if app._paper_thread == app.history.current else None)
+                        thread = app._paper_thread
+                    if not latest:
+                        self._json({"error": "No recent answer."}, 404)
+                        return
+                    opened = app.present_card(**latest, thread=thread)
+                elif note_id:
+                    note = visual_notes.get_note(note_id)
+                    if not note:
+                        self._json({"error": "Visual note not found."}, 404)
+                        return
+                    opened = app.present_card(note["title"], note.get("body", ""),
+                                              note["visual_items"], note["strokes"], note["id"])
+                else:
+                    response_id = body.get("response_id")
+                    if response_id is not None:
+                        opened = app.open_response_card(response_id)
+                        if opened is None:
+                            self._json({"error": "This answer is unavailable in the current chat."}, 404)
+                            return
+                    else:
+                        opened = app.present_card(body.get("title", "Helpie answer"), body.get("body", ""))
+            except (ValueError, TypeError):
+                self._json({"error": "Invalid paper card."}, 400)
+                return
+            self._json({"ok": opened}, 200 if opened else 503)
+            return
+        if path == "/api/note-cards/close":
+            card_id = body.get("id")
+            if not isinstance(card_id, str) or not re.fullmatch(r"[0-9a-f]{32}", card_id):
+                self._json({"error": "Invalid paper card."}, 400)
+                return
+            closed = desktop_shell.request("card-close-" + card_id)
+            if closed:
+                app.discard_paper_card(card_id)
+                audit.log("Closed a desktop paper card", source="notes")
+            self._json({"ok": closed}, 200 if closed else 503)
+            return
         if path == "/api/visual-notes/save":
             try:
-                note = visual_notes.save_note(
-                    str(body.get("id", "")), body.get("title", ""), body.get("strokes"),
-                    body.get("visual_items"),
-                )
+                note = app.save_visual_note(body)
             except ValueError as exc:
                 self._json({"error": str(exc)}, 400)
                 return
@@ -1308,6 +2666,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "visual note could not be saved"}, 500)
                 return
             audit.log("Saved a visual note", source="notes")
+            if note.get("lesson_linked"):
+                audit.log("Linked a saved lesson to its chat", source="notes")
+                app.bus.push({"type": "recall"})
             self._json({"note": note})
             return
         if path == "/api/visual-notes/exported":
@@ -1316,7 +2677,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/visual-notes/delete":
             try:
-                removed = visual_notes.delete_note(str(body.get("id", "")))
+                removed = app.delete_visual_note(str(body.get("id", "")))
             except ValueError as exc:
                 self._json({"error": str(exc)}, 400)
                 return
@@ -1327,6 +2688,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "visual note not found"}, 404)
                 return
             audit.log("Deleted a visual note", source="notes")
+            app.bus.push({"type": "recall"})
             self._json({"ok": True})
             return
         if path == "/api/new_chat":
@@ -1349,7 +2711,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "chat": chat})
             return
         if path == "/api/history/delete":
-            removed = app.history.delete(str(body.get("id", "")))
+            chat_id = str(body.get("id", ""))
+            was_current = chat_id == app.history.current
+            removed = app.history.delete(chat_id)
+            if removed:
+                app.brain.llm.reset()
+                if was_current:
+                    app.brain.cancel_model_proposal()
             app.bus.push({"type": "history", "chats": app.history.list_chats()})
             self._json({"ok": removed})
             return
@@ -1384,6 +2752,92 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/memory/delete", "/api/memory/clear", "/api/routines/delete"):
             self._json({"error": "This action requires separate confirmation."}, 403)
             return
+        if path == "/api/desktop-plans/propose":
+            if set(body) != {"request"}:
+                self._json({"error": "An application plan request is required."}, 400)
+                return
+            names = desktop_plan.model_request(body["request"])
+            if not names:
+                self._json({"error": "Use only reviewed application names in the requested order."}, 400)
+                return
+            llm = app.brain.llm
+            if not llm.available:
+                self._json({"error": "Configure an AI provider before requesting a proposal."}, 503)
+                return
+            if (app.desktop_tasks.status()["state"] in {"running", "stopping"}
+                    or app.desktop_plan_drafts.has_pending()):
+                self._json({"error": "Finish the existing desktop review or task first."}, 409)
+                return
+            try:
+                raw = llm.propose_desktop_apps(names)
+                steps = desktop_plan.model_steps(raw, names)
+                if not steps:
+                    raise ValueError("Unverified proposal.")
+                token, plan = app.desktop_tasks.prepare(app.desktop_plan_drafts, steps, source="model")
+            except (ValueError, TypeError, OSError):
+                self._json({"error": "The provider could not produce a supported plan."}, 400)
+                return
+            audit.log("Requested model desktop plan approval", source="action")
+            self._json({"token": token, "preview": plan.preview, "source": plan.source,
+                        "steps": [{"name": s.name, "target": s.target, "expected": s.expected,
+                                   "preview": s.preview} for s in plan.steps],
+                        "expires_in_seconds": approval_drafts.APPROVAL_SECONDS})
+            return
+        if path == "/api/desktop-plans/prepare":
+            if set(body) != {"steps"}:
+                self._json({"error": "Desktop steps are required."}, 400)
+                return
+            try:
+                token, plan = app.desktop_tasks.prepare(app.desktop_plan_drafts, body.get("steps"), source="direct")
+            except ValueError:
+                self._json({"error": "Unsupported plan or a desktop task is already running."}, 400)
+                return
+            audit.log("Requested desktop plan approval", source="action")
+            self._json({"token": token, "preview": plan.preview,
+                        "steps": [{"name": s.name, "target": s.target, "expected": s.expected,
+                                   "preview": s.preview} for s in plan.steps],
+                        "expires_in_seconds": approval_drafts.APPROVAL_SECONDS})
+            return
+        if path == "/api/desktop-plans/cancel":
+            token = body.get("token")
+            if not isinstance(token, str):
+                self._json({"error": "Approval token required."}, 400)
+                return
+            app.desktop_plan_drafts.cancel(token)
+            self._json({"ok": True})
+            return
+        if path == "/api/desktop-plans/confirm":
+            if set(body) != {"token"}:
+                self._json({"error": "An approval token is required."}, 400)
+                return
+            try:
+                status = _confirm_desktop_task(app, body["token"])
+            except ValueError:
+                self._json({"error": "Approval invalid or a task is already running."}, 409)
+                return
+            except RuntimeError:
+                self._json({"error": "The desktop stop control is unavailable."}, 503)
+                return
+            self._json(status)
+            return
+        if path == "/api/desktop/stop":
+            if set(body) != {"task_id"}:
+                self._json({"error": "A task ID is required."}, 400)
+                return
+            try:
+                status = app.desktop_tasks.stop(body["task_id"])
+            except ValueError:
+                self._json({"error": "Desktop task is no longer active."}, 409)
+                return
+            app.clear_visual_annotations()
+            self._json(status)
+            return
+        if path == "/api/desktop/status":
+            if body:
+                self._json({"error": "Unexpected status fields."}, 400)
+                return
+            self._json(app.desktop_tasks.status())
+            return
         if path == "/api/action-approval/prepare":
             try:
                 token, preview = app.ui_action_drafts.prepare(body.get("action"), body.get("args"))
@@ -1401,6 +2855,46 @@ class Handler(BaseHTTPRequestHandler):
                 return
             audit.log("Reviewed open windows", source="action")
             self._json({"windows": windows, "limited": limited})
+            return
+        if path == "/api/desktop-actions/review":
+            try:
+                controls = app.desktop_actions.review(body.get("token"))
+            except (ValueError, RuntimeError, TimeoutError, OSError):
+                self._json({"error": "Could not review controls. List windows again."}, 400)
+                return
+            audit.log("Reviewed desktop controls", source="action")
+            self._json({"controls": controls})
+            return
+        if path == "/api/desktop-actions/prepare":
+            try:
+                token, preview = app.desktop_actions.prepare(body.get("token"), body.get("text"))
+            except ValueError:
+                self._json({"error": "Control or input is invalid or expired."}, 400)
+                return
+            self._json({"token": token, "preview": preview})
+            return
+        if path == "/api/desktop-actions/confirm":
+            try:
+                status = _confirm_desktop_action(app, body.get("token"))
+            except RuntimeError:
+                self._json({"error": "Could not show the desktop action stop control."}, 503)
+                return
+            except ValueError:
+                self._json({"error": "Approval is invalid, expired or already used."}, 400)
+                return
+            self._json(status)
+            return
+        if path == "/api/desktop-actions/indicator-ready":
+            mode = app.desktop_indicator_mode
+            previous_task_id = app.desktop_indicator_previous_task_id if mode == "task" else None
+            app.desktop_indicator_ready.set()
+            self._json({"ok": True, "mode": mode, "previous_task_id": previous_task_id})
+            return
+        if path == "/api/desktop-actions/status":
+            self._json(app.desktop_actions.status())
+            return
+        if path == "/api/desktop-actions/cancel":
+            self._json(app.desktop_actions.cancel())
             return
         if path == "/api/windows/inspect":
             token = body.get("token")
@@ -1491,12 +2985,9 @@ class Handler(BaseHTTPRequestHandler):
                 if secret and not value:
                     self._json({"ok": True, "unchanged": True})
                     return
-                previous = dict(plugin.settings)
-                plugin.settings[key] = value
                 try:
-                    plugins._save_settings(plugin)
+                    plugins.update_plugin_setting(plugin, key, value)
                 except RuntimeError as exc:
-                    plugin.settings = previous
                     self._json({"error": str(exc)}, 503)
                     return
                 self._json({"ok": True})
@@ -1587,7 +3078,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 import shell
 
-                if target in {"full", "tiny", "hide-tiny"}:
+                if target in {"full", "tiny", "hide-tiny", "desk-chat", "desk-notes", "expand-chat", "hide-chat"}:
+                    audit.log("Requested Helpie window", target, source="desktop")
                     self._json({"ok": shell.request(target)})
                 else:
                     self._json({"error": "unknown target"}, 400)

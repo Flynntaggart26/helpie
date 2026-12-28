@@ -6,6 +6,8 @@ import os
 import sys
 from pathlib import Path
 
+from teaching_profile import normalize as normalize_teaching
+
 try:  # Use a distinct name so third-party libraries can import stdlib secrets.
     import dpapi_secrets as dpapi
 except Exception:  # pragma: no cover
@@ -43,6 +45,7 @@ NOTES_PATH = DATA_DIR / "notes.md"
 PORT_PATH = DATA_DIR / "port.txt"
 
 DEFAULTS = {
+    "teaching_v1": normalize_teaching({}),
     "user_name": "",
     "provider": "gemini",
     "api_key": "",
@@ -59,6 +62,8 @@ DEFAULTS = {
     "cloud_tts_consent": False,
     "screen_context_consent": False,
     "companion_live_view_consent": False,
+    "lesson_memory_consent": False,
+    "suggest_next": False,
     "screen_capture_target": "picker",
     "screen_capture_target_id": "",
     "screen_capture_region": None,
@@ -99,10 +104,13 @@ def load() -> dict:
     if SETTINGS_PATH.exists():
         try:
             raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raw = {}
             cfg = _merge(cfg, raw)
         except (json.JSONDecodeError, OSError):
             raw = {}
 
+    cfg["teaching_v1"] = normalize_teaching(cfg.get("teaching_v1"))
     legacy_plaintext = []
     for field in ("api_key", "openai_key", "wake_word_access_key", "groq_speech_key"):
         encrypted = str(raw.get(f"{field}_enc") or "")
@@ -133,6 +141,7 @@ def load() -> dict:
 def save(cfg: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     clean = dict(cfg)
+    clean["teaching_v1"] = normalize_teaching(clean.get("teaching_v1"))
     clean.pop("_mics", None)
     clean.pop("_has_key", None)
     clean.pop("key_hint", None)

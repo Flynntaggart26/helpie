@@ -15,10 +15,11 @@ from typing import Any, Callable, Optional
 import jsonschema
 import config
 from plugin_policy import PLUGIN_RUNTIME_FILES, REVIEWED_BUNDLED_PLUGINS
+from plugin_state import PLUGIN_STATE_LOCK
 
-PLUGINS_DIR = Path(__file__).resolve().parent.parent / "plugins"
+PLUGINS_DIR = config.APP_DIR / "plugins"
 PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
-SCHEMA_PATH = Path(__file__).resolve().parent / "plugin_schema.json"
+SCHEMA_PATH = config.APP_DIR / "core" / "plugin_schema.json"
 SECRET_SETTING = re.compile(r"(?:key|secret|token|password)", re.I)
 
 
@@ -82,6 +83,18 @@ def _save_settings(plugin: "Plugin") -> None:
     _save_settings_data(plugin.manifest, plugin.settings)
 
 
+def update_plugin_setting(plugin: "Plugin", key: str, value: Any) -> None:
+    with PLUGIN_STATE_LOCK:
+        previous = dict(plugin.settings)
+        plugin.settings[key] = value
+        try:
+            _save_settings(plugin)
+        except Exception:
+            plugin.settings = previous
+            raise
+        plugin.settings_revision += 1
+
+
 @dataclass
 class PluginManifest:
     name: str
@@ -116,6 +129,9 @@ class Plugin:
     reviewed: bool = False
     error: str = ""
     settings: dict = field(default_factory=dict)
+    settings_revision: int = 0
+    lifecycle_revision: int = 0
+    stopping: bool = False
 
     def load(self) -> bool:
         if self.enabled is False:
@@ -160,21 +176,41 @@ class Plugin:
             return False
 
     def unload(self) -> None:
-        module = self.module
-        module_name = getattr(module, "__name__", None)
-        if self.instance and hasattr(self.instance, "shutdown"):
-            try:
-                self.instance.shutdown()
-            except Exception:
-                pass
-        self.instance = None
-        self.module = None
-        self._api = None
-        if module_name and sys.modules.get(module_name) is module:
-            del sys.modules[module_name]
+        with PLUGIN_STATE_LOCK:
+            instance = _detach_plugin(self)
+        _shutdown_plugin(instance)
 
     def _make_api(self) -> "PluginAPI":
         return PluginAPI(self)
+
+
+def _detach_plugin(plugin: Plugin):
+    """Remove live references while locked. Shutdown runs after releasing locks."""
+    module = getattr(plugin, "module", None)
+    instance = plugin.instance
+    plugin.instance = None
+    plugin.module = None
+    plugin._api = None
+    module_name = getattr(module, "__name__", None)
+    if module_name and sys.modules.get(module_name) is module:
+        del sys.modules[module_name]
+    return instance
+
+
+def _shutdown_plugin(instance) -> None:
+    if instance and hasattr(instance, "shutdown"):
+        try:
+            instance.shutdown()
+        except Exception:
+            pass
+
+
+def _finish_plugin_shutdown(plugin: Plugin, instance) -> None:
+    try:
+        _shutdown_plugin(instance)
+    finally:
+        with PLUGIN_STATE_LOCK:
+            plugin.stopping = False
 
 
 class PluginAPI:
@@ -185,7 +221,6 @@ class PluginAPI:
         self._perms = set(plugin.manifest.permissions)
         self._hooks: dict[str, list[Callable]] = {}
         self._commands: dict[str, Callable] = {}
-        self._settings = dict(plugin.settings)
 
     def _check(self, perm: str) -> None:
         if perm not in self._perms:
@@ -213,13 +248,13 @@ class PluginAPI:
     # --- Settings ---
     def get_setting(self, key: str, default: Any = None) -> Any:
         self._check("settings.read")
-        return self._settings.get(key, default)
+        # Settings can be edited in the UI while the plugin remains enabled.
+        with PLUGIN_STATE_LOCK:
+            return self._plugin.settings.get(key, default)
 
     def set_setting(self, key: str, value: Any) -> None:
         self._check("settings.write")
-        self._settings[key] = value
-        self._plugin.settings[key] = value
-        _save_settings(self._plugin)
+        update_plugin_setting(self._plugin, key, value)
 
     # --- File System ---
     def read_file(self, path: str) -> str:
@@ -350,7 +385,7 @@ class PluginManager:
         return results
 
     def load_all(self) -> dict[str, bool]:
-        with self._lock:
+        with self._lock, PLUGIN_STATE_LOCK:
             results = {}
             plugins_root = PLUGINS_DIR.resolve()
             for item in plugins_root.iterdir():
@@ -403,37 +438,60 @@ class PluginManager:
             return self.plugins.get(name)
 
     def enable(self, name: str) -> bool:
-        with self._lock:
+        with self._lock, PLUGIN_STATE_LOCK:
             plugin = self.plugins.get(name)
-            if not plugin or not plugin.reviewed:
+            if not plugin or not plugin.reviewed or getattr(plugin, "stopping", False):
                 return False
             if plugin.enabled:
                 return True
+            plugin.lifecycle_revision = getattr(plugin, "lifecycle_revision", 0) + 1
             plugin.enabled = True
             if plugin.load():
                 return True
             plugin.enabled = False
-            plugin.unload()
-            return False
+            plugin.stopping = True
+            instance = _detach_plugin(plugin)
+        _finish_plugin_shutdown(plugin, instance)
+        return False
 
     def disable(self, name: str) -> bool:
-        with self._lock:
+        with self._lock, PLUGIN_STATE_LOCK:
             plugin = self.plugins.get(name)
             if not plugin:
                 return False
+            plugin.lifecycle_revision = getattr(plugin, "lifecycle_revision", 0) + 1
             if not plugin.enabled:
                 return True
             plugin.enabled = False
-            plugin.unload()
-            return True
+            plugin.stopping = True
+            instance = _detach_plugin(plugin)
+        _finish_plugin_shutdown(plugin, instance)
+        return True
 
     def reload(self, name: str) -> bool:
-        with self._lock:
+        with self._lock, PLUGIN_STATE_LOCK:
             plugin = self.plugins.get(name)
             if not plugin or not plugin.enabled or not plugin.reviewed:
                 return False
-            plugin.unload()
-            return plugin.load()
+            plugin.lifecycle_revision += 1
+            revision = plugin.lifecycle_revision
+            plugin.enabled = False
+            plugin.stopping = True
+            instance = _detach_plugin(plugin)
+        _finish_plugin_shutdown(plugin, instance)
+        with self._lock, PLUGIN_STATE_LOCK:
+            if (self.plugins.get(name) is not plugin or plugin.enabled
+                    or plugin.lifecycle_revision != revision or plugin.stopping):
+                return False
+            plugin.lifecycle_revision += 1
+            plugin.enabled = True
+            if plugin.load():
+                return True
+            plugin.enabled = False
+            plugin.stopping = True
+            failed = _detach_plugin(plugin)
+        _finish_plugin_shutdown(plugin, failed)
+        return False
 
     def list_plugins(self) -> list[dict]:
         with self._lock:
@@ -456,9 +514,17 @@ class PluginManager:
             return result
 
     def shutdown(self) -> None:
-        with self._lock:
+        with self._lock, PLUGIN_STATE_LOCK:
+            instances = []
             for plugin in self.plugins.values():
-                plugin.unload()
+                plugin.enabled = False
+                plugin.lifecycle_revision = getattr(plugin, "lifecycle_revision", 0) + 1
+                if getattr(plugin, "stopping", False):
+                    continue
+                plugin.stopping = True
+                instances.append((plugin, _detach_plugin(plugin)))
+        for plugin, instance in instances:
+            _finish_plugin_shutdown(plugin, instance)
 
 
 # Global instance

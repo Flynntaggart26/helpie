@@ -8,11 +8,9 @@ class Plugin:
     def __init__(self):
         self.api = None
         self._base_url = "https://api.notion.com/v1"
-        self._headers = None
 
     def init(self, api):
         self.api = api
-        self._load_headers()
         api.register_command(
             "create_page",
             self.create_page,
@@ -48,17 +46,16 @@ class Plugin:
     def shutdown(self):
         print("[Notion] Plugin unloaded")
 
-    def _load_headers(self):
-        settings = self._get_settings()
+    def _load_headers(self, settings=None):
+        settings = self._get_settings() if settings is None else settings
         api_key = settings.get("api_key", "")
         if api_key:
-            self._headers = {
+            return {
                 "Authorization": f"Bearer {api_key}",
                 "Notion-Version": "2022-06-28",
                 "Content-Type": "application/json"
             }
-        else:
-            self._headers = None
+        return None
 
     def _get_settings(self) -> dict:
         return {
@@ -66,18 +63,25 @@ class Plugin:
             "default_parent_id": self.api.get_setting("default_parent_id", ""),
         }
 
-    def _notion_request(self, method: str, endpoint: str, json_data: dict = None) -> dict:
-        if not self._headers:
+    def _notion_request(self, method: str, endpoint: str, json_data: dict = None, params: dict = None,
+                        settings=None, authorize=None) -> dict:
+        headers = self._load_headers(settings)
+        if not headers:
             return {"error": "Not authenticated. Set Notion API key in Settings."}
         import requests
         url = f"{self._base_url}{endpoint}"
         try:
-            resp = requests.request(method, url, headers=self._headers, json=json_data, timeout=15)
+            if authorize is not None and not authorize():
+                return {"error": "Notion connection changed."}
+            resp = requests.request(method, url, headers=headers, json=json_data, params=params,
+                                    timeout=15, allow_redirects=False)
             if resp.status_code == 401:
                 return {"error": "Invalid API key"}
+            if not 200 <= resp.status_code < 300:
+                return {"error": f"Notion returned HTTP {resp.status_code}."}
             return {"status": resp.status_code, "json": resp.json() if resp.content else {}}
-        except Exception as e:
-            return {"error": str(e)}
+        except Exception:
+            return {"error": "Notion request failed. Check the connection and settings."}
 
     def _resolve_parent_id(self, args: dict = None) -> Optional[str]:
         explicit = (args or {}).get("parent_id", "")
@@ -170,29 +174,42 @@ class Plugin:
         query = (args or {}).get("query", "").strip()
         if not query:
             return "Search query required. Try 'notion search meeting notes'."
-        result = self._notion_request("POST", "/search", json_data={"query": query, "page_size": 10})
-        if "error" in result:
-            return f"Error: {result['error']}"
+        try:
+            links = self.search_links(query)
+        except ValueError as error:
+            return str(error)
+        return "\n".join(f"{i}. [{kind}] {title} ({url.rsplit('/', 1)[-1]})"
+                         for i, (title, url, kind) in enumerate(links, 1)) or "No results found."
+
+    def search_links(self, query, *, settings=None, authorize=None):
+        from uuid import UUID
+        result = self._notion_request("POST", "/search", json_data={"query": query, "page_size": 10}, settings=settings, authorize=authorize)
         if result.get("status") != 200:
-            return f"Search failed: {result['json']}"
+            raise ValueError("Notion search failed. Check the integration key and page access.")
         results = result["json"].get("results", [])
-        if not results:
-            return "No results found."
-        lines = [f"🔍 Found {len(results)} results:"]
-        for i, item in enumerate(results[:10], 1):
+        links = []
+        for item in results[:10]:
             obj_type = item.get("object", "")
+            if obj_type not in {"page", "database"}:
+                continue
             title = ""
             if obj_type == "page":
                 props = item.get("properties", {})
                 for prop in props.values():
                     if prop.get("type") == "title":
                         title_arr = prop.get("title", [])
-                        title = "".join(t.get("text", {}).get("content", "") for t in title_arr)
+                        title = "".join(t.get("plain_text") or t.get("text", {}).get("content", "")
+                                        for t in title_arr)
                         break
             elif obj_type == "database":
-                title = item.get("title", [{}])[0].get("text", {}).get("content", "")
-            lines.append(f"  {i+1}. [{obj_type}] {title or '(untitled)'} ({item['id']})")
-        return "\n".join(lines)
+                title = "".join(t.get("plain_text") or t.get("text", {}).get("content", "")
+                                for t in item.get("title", []))
+            try:
+                page_id = UUID(str(item.get("id"))).hex
+            except ValueError:
+                continue
+            links.append((title or "(untitled)", f"https://www.notion.so/{page_id}", obj_type))
+        return links
 
     def create_database_entry(self, args: dict = None) -> str:
         database_id = (args or {}).get("database_id", "").strip()

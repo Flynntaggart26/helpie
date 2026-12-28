@@ -6,9 +6,12 @@ import json
 import math
 import re
 import threading
+import time
 import uuid
 
 import config
+import math_teaching
+from note_scene import validate_diagram, validate_scene
 
 NOTES_FILE = config.DATA_DIR / "visual_notes.json"
 MAX_NOTES = 100
@@ -16,11 +19,16 @@ MAX_STROKES = 200
 MAX_POINTS_PER_STROKE = 500
 MAX_POINTS_TOTAL = 10_000
 MAX_TITLE_LENGTH = 120
+MAX_BODY_LENGTH = 8000
 MAX_STORE_BYTES = 5_000_000
 MAX_VISUAL_ITEMS = 3
 ALLOWED_COLORS = {"#55d6ff", "#f59e0b", "#f472b6", "#f8fafc"}
 _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _lock = threading.RLock()
+_cards: dict[str, tuple[float, dict]] = {}
+_card_lock = threading.Lock()
+MAX_CARDS = 32
+CARD_LIFETIME = 3600
 
 
 def _read_unlocked() -> list[dict]:
@@ -40,8 +48,8 @@ def _read_unlocked() -> list[dict]:
     seen_ids: set[str] = set()
     for item in payload:
         if (not isinstance(item, dict)
-                or set(item) not in ({"id", "title", "updated_at", "strokes"},
-                                     {"id", "title", "updated_at", "strokes", "visual_items"})
+                or not {"id", "title", "updated_at", "strokes"} <= set(item)
+                or not set(item) <= {"id", "title", "updated_at", "strokes", "visual_items", "body"}
                 or not isinstance(item.get("id"), str) or not _ID_RE.fullmatch(item["id"])
                 or item["id"] in seen_ids
                 or not isinstance(item.get("title"), str) or not item["title"].strip()
@@ -54,7 +62,8 @@ def _read_unlocked() -> list[dict]:
         notes.append({"id": item["id"], "title": item["title"],
                       "updated_at": item["updated_at"],
                       "strokes": _normalize_strokes(item["strokes"]),
-                      "visual_items": _normalize_visual_items(item.get("visual_items", []))})
+                      "visual_items": _normalize_visual_items(item.get("visual_items", [])),
+                      "body": _normalize_body(item.get("body", ""))})
     return notes
 
 
@@ -66,6 +75,69 @@ def _write_unlocked(items: list[dict]) -> None:
         raise ValueError("Visual notes reached the local storage limit. Delete an old note first.")
     temporary.write_bytes(encoded)
     temporary.replace(NOTES_FILE)
+
+
+def _normalize_body(value: object) -> str:
+    if (not isinstance(value, str) or len(value) > MAX_BODY_LENGTH
+            or any(ord(char) < 32 and char not in "\n\r\t" for char in value)):
+        raise ValueError("Note text must be at most 8,000 characters.")
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def create_card(title: str, body: str, visual_items: object = None,
+                strokes: object = None, note_id: str = "", thread: str | None = None,
+                response_id=None, turn=None) -> dict:
+    """Create a transient presentation. Only save_note writes anything to disk."""
+    if (not isinstance(title, str) or not title.strip() or len(title) > MAX_TITLE_LENGTH
+            or any(ord(char) < 32 for char in title)):
+        raise ValueError("Enter a title up to 120 characters.")
+    body = _normalize_body(body)
+    items = _normalize_visual_items([] if visual_items is None else visual_items)
+    marks = _normalize_strokes([] if strokes is None else strokes)
+    if not body.strip() and not items and not marks:
+        raise ValueError("A paper card needs text or a drawing.")
+    card = {"id": uuid.uuid4().hex, "title": title.strip(), "body": body,
+            "visual_items": items, "strokes": marks}
+    if isinstance(thread, str) and thread:
+        card["thread"] = thread
+    if isinstance(response_id, str) and type(turn) is int:
+        card["response_id"], card["turn"] = response_id, turn
+    if note_id:
+        if not isinstance(note_id, str) or not _ID_RE.fullmatch(note_id):
+            raise ValueError("Invalid visual note ID.")
+        card["note_id"] = note_id
+    with _card_lock:
+        now = time.monotonic()
+        for key in list(_cards):
+            if _cards[key][0] <= now:
+                del _cards[key]
+        while len(_cards) >= MAX_CARDS:
+            del _cards[next(iter(_cards))]
+        _cards[card["id"]] = (now + CARD_LIFETIME, card)
+    return card
+
+
+def get_card(card_id: str) -> dict | None:
+    if not isinstance(card_id, str) or not _ID_RE.fullmatch(card_id):
+        return None
+    with _card_lock:
+        entry = _cards.get(card_id)
+        if not entry or entry[0] <= time.monotonic():
+            _cards.pop(card_id, None)
+            return None
+        return entry[1]
+
+
+def discard_card(card_id: str) -> None:
+    with _card_lock:
+        _cards.pop(card_id, None)
+
+
+def bind_card_note(card_id: str, previous_id: str, note_id: str) -> None:
+    with _card_lock:
+        entry = _cards.get(card_id) if isinstance(card_id, str) else None
+        if entry and entry[0] > time.monotonic() and (entry[1].get("note_id") or "") == previous_id:
+            entry[1]["note_id"] = note_id
 
 
 def _normalize_strokes(value: object) -> list[dict]:
@@ -112,6 +184,24 @@ def _normalize_visual_items(value: object) -> list[dict]:
         raise ValueError("A visual note can contain up to three visual items.")
     if not value:
         return []
+    if any(isinstance(item, dict) and item.get("kind") in {"scene2d", "scene3d", "math_lesson"} for item in value):
+        result = []
+        for item in value:
+            if isinstance(item, dict) and item.get("kind") == "math_lesson":
+                lesson = math_teaching.validate_lesson(item)
+                if lesson is None:
+                    raise ValueError("Invalid math lesson.")
+                result.append(lesson)
+            elif isinstance(item, dict) and item.get("kind") in {"scene2d", "scene3d"}:
+                if set(item) != {"kind", "scene"}:
+                    raise ValueError("Invalid 3D visual item.")
+                # Keep the validated scene intact so drawing steps and dashed lines
+                # survive both card creation and notebook save/open.
+                validator = validate_scene if item["kind"] == "scene3d" else validate_diagram
+                result.append({"kind": item["kind"], "scene": validator(item["scene"])})
+            else:
+                result.extend(_normalize_visual_items([item]))
+        return result
     raw_items = []
     for item in value:
         if not isinstance(item, dict):
@@ -119,6 +209,7 @@ def _normalize_visual_items(value: object) -> list[dict]:
         source = dict(item)
         if source.get("kind") == "graph":
             source.pop("segments", None)  # Recompute bounded points from its expression.
+            source.pop("y_range", None)
         raw_items.append(source)
     try:
         from brain import VISUAL_RESPONSE_MARKER, VISUAL_SCHEMA_VERSION, _parse_visual_response
@@ -148,7 +239,7 @@ def get_note(note_id: str) -> dict | None:
 
 
 def save_note(note_id: str, title: str, strokes: object,
-              visual_items: object = None) -> dict:
+              visual_items: object = None, body: object = None) -> dict:
     if not isinstance(title, str):
         raise ValueError("Enter a title up to 120 characters.")
     title = title.strip()
@@ -172,7 +263,9 @@ def save_note(note_id: str, title: str, strokes: object,
         clean_visual_items = _normalize_visual_items(visual_source)
         note = {"id": existing["id"] if existing else uuid.uuid4().hex,
                 "title": title, "updated_at": now, "strokes": clean_strokes,
-                "visual_items": clean_visual_items}
+                "visual_items": clean_visual_items,
+                "body": _normalize_body(existing.get("body", "") if body is None and existing
+                                        else "" if body is None else body)}
         if existing:
             notes[notes.index(existing)] = note
         else:
