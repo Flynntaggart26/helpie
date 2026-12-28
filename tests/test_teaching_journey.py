@@ -17,7 +17,7 @@ server = lesson_fixture.server
 class TeachingJourney(unittest.TestCase):
     def setUp(self):
         lesson_fixture.LessonIntegration.setUp(self)
-        self.folder = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / ".codex-local" / "qa")
+        self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.path = Path(self.folder.name)
         for p in (patch.object(history, "PATH", self.path / "history.json"),

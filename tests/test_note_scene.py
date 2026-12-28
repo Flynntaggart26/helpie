@@ -86,7 +86,7 @@ class SceneTests(unittest.TestCase):
 
     def test_scene_card_and_notebook_round_trip(self):
         scene = {"kind": "scene3d", "scene": note_scene.shark_scene()}
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / ".codex-local") as folder:
+        with tempfile.TemporaryDirectory() as folder:
             with patch.object(visual_notes, "NOTES_FILE", Path(folder) / "notes.json"):
                 card = visual_notes.create_card("Shark", "Anatomy", [scene])
                 note = visual_notes.save_note("", "Shark", [], card["visual_items"], "Anatomy")

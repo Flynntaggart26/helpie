@@ -67,7 +67,7 @@ class GeometryTests(unittest.TestCase):
 
     def test_card_save_open_and_speech_steps(self):
         answer, item = geometry_steps.solve_request("Find the area of a right triangle with legs 3 and 4")
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / ".codex-local") as folder:
+        with tempfile.TemporaryDirectory() as folder:
             with patch.object(visual_notes, "NOTES_FILE", Path(folder) / "notes.json"):
                 card = visual_notes.create_card("Triangle", answer, [item])
                 note = visual_notes.save_note("", "Triangle", [], card["visual_items"], answer)

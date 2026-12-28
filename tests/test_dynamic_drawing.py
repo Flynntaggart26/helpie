@@ -199,7 +199,7 @@ class DynamicDrawingTests(unittest.TestCase):
 
     def test_diagram_save_reopen_and_packaging(self):
         item = {"kind": "scene2d", "scene": note_scene.water_cycle_diagram()}
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / ".codex-local") as folder:
+        with tempfile.TemporaryDirectory() as folder:
             with patch.object(visual_notes, "NOTES_FILE", Path(folder) / "notes.json"):
                 saved = visual_notes.save_note("", "Water", [], [item], "Cycle")
                 self.assertEqual(visual_notes.get_note(saved["id"])["visual_items"], [item])

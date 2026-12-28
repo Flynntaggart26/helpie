@@ -31,7 +31,7 @@ class PaperCardTests(unittest.TestCase):
 
     def test_saved_text_survives_legacy_editor_update(self):
         import tempfile
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / ".codex-local") as folder:
+        with tempfile.TemporaryDirectory() as folder:
             with patch.object(visual_notes, "NOTES_FILE", Path(folder) / "notes.json"):
                 note = visual_notes.save_note("", "Title", [], body="- One\n- Two")
                 visual_notes.save_note(note["id"], "Edited", [])

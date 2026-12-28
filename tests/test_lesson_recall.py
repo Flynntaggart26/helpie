@@ -38,7 +38,7 @@ class Contract(unittest.TestCase):
 
     def test_history_caller_persists_only_own_lesson_metadata(self):
         from core import history
-        with tempfile.TemporaryDirectory(dir=".codex-local/qa") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             with patch.object(history, "PATH", path / "history.json"), patch.object(history.config, "DATA_DIR", path):
                 store = history.History()
@@ -57,7 +57,7 @@ class Contract(unittest.TestCase):
         from core import history
 
         fixture.LessonIntegration.setUp(self)
-        with tempfile.TemporaryDirectory(dir=".codex-local/qa") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             with patch.object(history, "PATH", path / "history.json"), patch.object(history.config, "DATA_DIR", path):
                 self.app.history = history.History()
