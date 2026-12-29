@@ -82,13 +82,41 @@ class RecoveryAtomicTests(unittest.TestCase):
     def test_unexpected_history_shape_is_preserved(self):
         with temporary_project_dir() as directory:
             path = Path(directory) / "history.json"
-            for original in (b'{"chats":[]}', b'[{"messages":null}]', b'\xff'):
+            for original in (b'{"chats":[]}', b'[{"messages":null}]', b'\xff',
+                             b'[{}]', b'[{"messages":[{}]}]', b'[{"messages":[{"text":null}]}]'):
                 with self.subTest(original=original):
                     path.write_bytes(original)
                     with patch.object(history, "PATH", path):
                         store = history.History()
                         store.append("user", "test")
                     self.assertEqual(path.read_bytes(), original)
+
+    def test_legacy_history_with_missing_optional_metadata_still_loads(self):
+        with temporary_project_dir() as directory:
+            path = Path(directory) / "history.json"
+            path.write_text('[{"messages":[{"text":"old message"}]}]', encoding="utf-8")
+            with patch.object(history, "PATH", path):
+                store = history.History()
+                self.assertEqual(store.current_chat()["messages"][0]["text"], "old message")
+                store.append("user", "new message")
+            self.assertEqual(len(json.loads(path.read_text(encoding="utf-8"))[0]["messages"]), 2)
+
+    def test_failed_legacy_migration_removes_all_plaintext_fields(self):
+        with temporary_project_dir() as directory:
+            root = Path(directory)
+            path = root / "settings.json"
+            path.write_text(json.dumps({"api_key": "old", "api_key_enc": "token",
+                                        "openai_key": "legacy"}), encoding="utf-8")
+            protector = Mock()
+            protector.unprotect.return_value = "decrypted"
+            protector.protect.return_value = ""
+            with patch.object(config, "DATA_DIR", root), patch.object(config, "SETTINGS_PATH", path), \
+                 patch.object(config, "dpapi", protector):
+                config.load()
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("api_key", saved)
+            self.assertNotIn("openai_key", saved)
+            self.assertEqual(saved["api_key_enc"], "token")
 
     def test_replace_and_encryption_failures_preserve_settings(self):
         with temporary_project_dir() as directory:

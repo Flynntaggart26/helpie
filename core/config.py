@@ -47,6 +47,7 @@ SETTINGS_PATH = DATA_DIR / "settings.json"
 NOTES_PATH = DATA_DIR / "notes.md"
 PORT_PATH = DATA_DIR / "port.txt"
 _WRITE_LOCK = threading.RLock()
+_CREDENTIAL_FIELDS = ("api_key", "openai_key", "wake_word_access_key", "groq_speech_key")
 
 
 def atomic_json(path: Path, value: dict | list) -> None:
@@ -158,7 +159,7 @@ def load() -> dict:
     cfg["teaching_v1"] = normalize_teaching(cfg.get("teaching_v1"))
     cfg["ollama_auto_start"] = cfg.get("ollama_auto_start") is True
     legacy_plaintext = []
-    for field in ("api_key", "openai_key", "wake_word_access_key", "groq_speech_key"):
+    for field in _CREDENTIAL_FIELDS:
         encrypted = str(raw.get(f"{field}_enc") or "")
         plaintext = str(raw.get(field) or "")
         if encrypted:
@@ -176,6 +177,7 @@ def load() -> dict:
         except (OSError, RuntimeError) as exc:
             for field in legacy_plaintext:
                 cfg[field] = ""
+            for field in _CREDENTIAL_FIELDS:
                 raw.pop(field, None)
             # Remove legacy plaintext after a protection failure when storage
             # is available. Preserve the original on an I/O failure.
@@ -206,7 +208,7 @@ def _save_locked(cfg: dict) -> None:
     clean.pop("_has_key", None)
     clean.pop("key_hint", None)
 
-    for field in ("api_key", "openai_key", "wake_word_access_key", "groq_speech_key"):
+    for field in _CREDENTIAL_FIELDS:
         key = str(clean.pop(field, "") or "").strip()
         encrypted_field = f"{field}_enc"
         if key:
