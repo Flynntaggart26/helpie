@@ -46,7 +46,8 @@ def _stream_lines(response, cancel):
                     break
                 yield chunk
         else:
-            yield from response.iter_content(chunk_size=4096)
+            # Without read1, a larger read can wait for the entire response.
+            yield from response.iter_content(chunk_size=1)
 
     for chunk in chunks():
         if cancel.is_set():

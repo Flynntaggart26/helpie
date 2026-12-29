@@ -55,6 +55,14 @@ class StreamTests(unittest.TestCase):
             list(self.llm.stream_text('hello', self.cancel))
         post.assert_called_once()
 
+    def test_reader_without_read1_requests_prompt_delivery(self):
+        from llm import _stream_lines
+        response = self.response([b'first\n', b'second\n'])
+        lines = _stream_lines(response, self.cancel)
+        self.assertEqual(next(lines), 'first')
+        response.iter_content.assert_called_once_with(chunk_size=1)
+        self.assertEqual(list(lines), ['second'])
+
     @patch('llm.requests.post')
     def test_latency_stream(self, post):
         post.return_value = self.response([b'data: {"choices":[{"delta":{"content":"\xc3',
