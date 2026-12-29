@@ -66,6 +66,11 @@ UI_DIR = ROOT / "ui"
 MAX_REQUEST_BODY = 1_048_576
 
 
+def retry_delay(attempt: int) -> float:
+    """Return the bounded delay in seconds for a health retry."""
+    return (.5, 1., 2., 4., 8.)[max(0, min(attempt, 4))]
+
+
 def _drawing_normalize(text):
     normalized = unicodedata.normalize("NFKD", text.casefold().replace("ı", "i"))
     return "".join(c for c in normalized if not unicodedata.combining(c))

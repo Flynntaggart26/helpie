@@ -2308,7 +2308,26 @@ function handleEvent(event) {
 }
 
 let tinyLoaded = false;
+let reconnecting = false;
+let reconnectAttempt = 0;
+
+function reconnectDelay(attempt) {
+  return [500, 1000, 2000, 4000, 8000][Math.max(0, Math.min(attempt, 4))];
+}
+
 async function poll() {
+  if (reconnecting) {
+    try {
+      const health = await api("/api/health");
+      if (!health.ok) throw new Error("Health check failed");
+      reconnecting = false;
+      reconnectAttempt = 0;
+      setTimeout(poll, 0);
+    } catch (_) {
+      setTimeout(poll, reconnectDelay(reconnectAttempt++));
+    }
+    return;
+  }
   try {
     const data = await api("/api/events?after=" + state.lastEvent);
     (data.events || []).forEach((event) => {
@@ -2322,7 +2341,10 @@ async function poll() {
       loadTinyReminder();
     }
   } catch (error) {
-    /* server may be restarting */
+    // Only health checks are retried while disconnected. Commands are never replayed.
+    reconnecting = true;
+    setTimeout(poll, reconnectDelay(reconnectAttempt++));
+    return;
   }
   setTimeout(poll, 400);
 }
