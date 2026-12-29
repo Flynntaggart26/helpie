@@ -74,6 +74,9 @@ class DesktopTaskRunner:
             if not can_start(len(plan.steps), True, all(
                     s.name in {"open_app", "verify_window", "draft_text"} for s in plan.steps)):
                 raise ValueError("Unsupported desktop plan.")
+            if (any(s.name == "draft_text" for s in plan.steps)
+                    and not callable(getattr(self._adapter, "read_result", None))):
+                raise ValueError("Draft result reading is unavailable.")
             task_id = secrets.token_hex(16)
             stop = threading.Event()
             self._stop = stop
@@ -220,6 +223,9 @@ class DesktopTaskRunner:
                 if self._check_escape(task_id, stop):
                     self._audit_step(task_id, index, "stopped")
                     break
+                if (step.name == "draft_text"
+                        and not callable(getattr(self._adapter, "read_result", None))):
+                    raise ValueError("Draft result reading is unavailable.")
                 action_stop = _DeadlineStop(stop, handoff_deadline) if handoff_deadline is not None else stop
                 result = self._adapter.execute(step, current, action_stop)
                 deadline = time.monotonic() + VERIFY_SECONDS
@@ -228,7 +234,7 @@ class DesktopTaskRunner:
                         self._status.update(message="Verifying the result.")
                 verified = False
                 while not self._check_escape(task_id, stop) and time.monotonic() < deadline:
-                    if step.name == "draft_text" and hasattr(self._adapter, "read_result"):
+                    if step.name == "draft_text":
                         observed = self._adapter.read_result(step, current, deadline, stop)
                         matched = verify_result(step.argument("text"), observed)
                     else:

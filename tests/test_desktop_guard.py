@@ -63,6 +63,9 @@ class FakeDesktop:
     def verify(self, step, snapshot, result, deadline=None, stop=None):
         return self.verify_ok
 
+    def read_result(self, step, snapshot, deadline, stop):
+        return self.value if self.verify_ok and not stop.is_set() else None
+
 
 class RunnerTests(unittest.TestCase):
     def test_handoff_timeout_never_writes(self):
@@ -140,6 +143,7 @@ class RunnerTests(unittest.TestCase):
                     self.focus = "Untitled - " + step.argument("app")
                 if step.name == "draft_text":
                     self.documents["Word"] = step.argument("text")
+                    self.value = self.documents["Word"]
                 return True
 
         desktop = TwoApps()

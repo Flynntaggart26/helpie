@@ -112,6 +112,7 @@ class ControlIdentityTests(unittest.TestCase):
         desktop.read.return_value = (1, 2, "A", "f")
         desktop.draft_ready.return_value = True
         desktop.verify.return_value = True
+        desktop.read_result.return_value = "Synthetic"
         writes = []
         def execute(step, snapshot, stop):
             if step.name == "draft_text":

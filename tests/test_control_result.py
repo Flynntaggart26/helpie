@@ -108,6 +108,23 @@ class ControlResultTests(unittest.TestCase):
         self.assertEqual(self.finish(runner), "complete")
         self.assertEqual(adapter.calls, ["verify_window", "draft_text", "open_app"])
 
+    def test_draft_requires_observed_result_before_any_dispatch(self):
+        for reader in (None, False):
+            with self.subTest(reader=reader):
+                adapter = SyntheticAdapter("draft")
+                adapter.read_result = reader
+                drafts = DesktopPlanDrafts()
+                token, _ = drafts.prepare([
+                    {"name": "verify_window", "args": {"name": "Synthetic window"}},
+                    {"name": "draft_text", "args": {"window": "Synthetic window",
+                        "field": "Text editor", "text": "draft"}},
+                ])
+                runner = guard.DesktopTaskRunner(adapter, Mock())
+                with self.assertRaises(ValueError):
+                    runner.start(token, drafts)
+                self.assertEqual(adapter.calls, [])
+                self.assertEqual(runner.status()["state"], "idle")
+
     def test_native_adapter_reads_only_same_focused_field(self):
         identity = ((1, 2), "insert", "Text editor")
         window = (7, 42, "Synthetic window")
