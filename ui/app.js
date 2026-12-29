@@ -102,7 +102,11 @@ async function api(path, options = {}) {
       "X-Helpie-Token": token,
     },
   });
-  if (!response.ok) throw new Error("HTTP " + response.status);
+  if (!response.ok) {
+    const error = new Error("HTTP " + response.status);
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -2310,9 +2314,13 @@ function handleEvent(event) {
 let tinyLoaded = false;
 let reconnecting = false;
 let reconnectAttempt = 0;
+let reconnectUnauthorized = false;
 
 function reconnectDelay(attempt) {
-  return [500, 1000, 2000, 4000, 8000][Math.max(0, Math.min(attempt, 4))];
+  const raw = document.querySelector('meta[name="helpie-retry-delays"]')?.content || "";
+  const delays = raw.split(",").map(Number);
+  if (delays.length !== 5 || !delays.every(n => Number.isFinite(n) && n >= 500 && n <= 8000)) return 8000;
+  return delays[Math.max(0, Math.min(attempt, delays.length - 1))];
 }
 
 async function poll() {
@@ -2320,6 +2328,18 @@ async function poll() {
     try {
       const health = await api("/api/health");
       if (!health.ok) throw new Error("Health check failed");
+      const pageSession = document.querySelector('meta[name="helpie-session"]')?.content || "";
+      if (pageSession && typeof health.session_id === "string" && health.session_id
+        && health.session_id !== pageSession) {
+        // Reload this same page to obtain the new token and reset the event cursor.
+        window.location.reload();
+        return;
+      }
+      if (reconnectUnauthorized) {
+        // A healthy server still rejecting this token cannot be repaired by replaying requests.
+        setTimeout(poll, reconnectDelay(reconnectAttempt++));
+        return;
+      }
       reconnecting = false;
       reconnectAttempt = 0;
       setTimeout(poll, 0);
@@ -2343,6 +2363,7 @@ async function poll() {
   } catch (error) {
     // Only health checks are retried while disconnected. Commands are never replayed.
     reconnecting = true;
+    reconnectUnauthorized = error?.status === 403;
     setTimeout(poll, reconnectDelay(reconnectAttempt++));
     return;
   }

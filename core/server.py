@@ -623,6 +623,8 @@ class App:
             self.cfg["screen_capture_target_id"] = ""
         self._no_voice = os.environ.get("HELPIE_NO_VOICE") == "1"
         self.api_token = os.urandom(32).hex()
+        # Public generation marker, independent of the private API token.
+        self.session_id = uuid.uuid4().hex
         self.metrics = TurnMetrics()
         self.bus = EventBus()
         self.state = "idle"
@@ -2570,6 +2572,9 @@ class Handler(BaseHTTPRequestHandler):
         content = target.read_bytes()
         if target == root / "index.html":
             content = content.replace(b"__HELPIE_API_TOKEN__", self.app.api_token.encode("ascii"))
+            content = content.replace(b"__HELPIE_SESSION_ID__", self.app.session_id.encode("ascii"))
+            delays = ",".join(str(round(retry_delay(i) * 1000)) for i in range(5))
+            content = content.replace(b"__HELPIE_RETRY_DELAYS__", delays.encode("ascii"))
         self._send(200, content, content_type)
 
     # -- routes ---------------------------------------------------------- #
@@ -2688,7 +2693,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(updater.check())
                 return
             if path == "/api/health":
-                self._json({"ok": True, "version": updater.current_version()})
+                self._json({"ok": True, "version": updater.current_version(),
+                            "session_id": app.session_id})
                 return
             if path == "/api/metrics":
                 self._json(app.metrics.summary())
