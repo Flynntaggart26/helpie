@@ -15,6 +15,85 @@ import visual_notes
 
 
 class MemoryRevision(unittest.TestCase):
+    def test_latest_card_keeps_response_link_when_saved_and_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            with patch.object(history, "PATH", path / "history.json"), \
+                    patch.object(history.config, "DATA_DIR", path), \
+                    patch.object(visual_notes, "NOTES_FILE", path / "notes.json"), \
+                    patch.object(visual_notes, "_cards", {}), \
+                    patch.object(server.desktop_shell, "request", return_value=True), \
+                    patch.object(server.audit, "log"):
+                app = server.App.__new__(server.App)
+                app.history = history.History()
+                app._recall_lock = threading.RLock()
+                app._paper_lock = threading.Lock()
+                app._speech_schedule_lock = threading.RLock()
+                app._ensure_speech_sync = Mock()
+                app.bus = Mock()
+                thread = app.history.new_chat()["id"]
+                answer = {"title": "Lesson", "body": "Old"}
+                app._paper_answer, app._paper_thread = answer, thread
+                app._paper_answers = {"response": (thread, answer)}
+                app._response_cards = {}
+                handler = server.Handler.__new__(server.Handler)
+                handler.app, handler.path = app, "/api/note-cards/open"
+                handler._trusted_local_request = handler._authorized_api = Mock(return_value=True)
+                handler._body, handler._json = Mock(return_value={"latest": True}), Mock()
+                handler.do_POST()
+                ident = app._response_cards["response"]
+                self.assertEqual(visual_notes.get_card(ident)["response_id"], "response")
+                note = app.save_visual_note({"card_id": ident, "title": "Lesson",
+                                             "body": "Old", "strokes": []})
+                app.discard_paper_card(ident)
+                app.save_visual_note({"id": note["id"], "title": "Edited", "body": "New", "strokes": []})
+                self.assertIsNone(app.open_response_card("response"))
+                handler.do_POST()
+                self.assertEqual(handler._json.call_args.args[1], 404)
+
+    def test_closed_card_note_mutation_cannot_reopen_retained_answer(self):
+        for mutation in ("edit", "delete"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                with patch.object(history, "PATH", path / "history.json"), \
+                        patch.object(history.config, "DATA_DIR", path), \
+                        patch.object(visual_notes, "NOTES_FILE", path / "notes.json"), \
+                        patch.object(visual_notes, "_cards", {}):
+                    app = server.App.__new__(server.App)
+                    app.history = history.History(recall_enabled=True)
+                    app._recall_lock = threading.RLock()
+                    app._paper_lock = threading.Lock()
+                    app._speech_schedule_lock = threading.RLock()
+                    app._ensure_speech_sync = Mock()
+                    app.bus, app.present_card = Mock(), Mock(return_value=True)
+                    thread = app.history.new_chat()["id"]
+                    answer = {"title": "Lesson", "body": "Old"}
+                    app._paper_answer, app._paper_thread = answer, thread
+                    app._paper_answers = {"response": (thread, answer)}
+                    card = visual_notes.create_card("Lesson", "Old", thread=thread,
+                                                    response_id="response", turn=1)
+                    app._response_cards = {"response": card["id"]}
+                    note = app.save_visual_note({"card_id": card["id"], "title": "Lesson",
+                                                 "body": "Old", "strokes": []})
+                    app.discard_paper_card(card["id"])
+                    self.assertTrue(app.open_response_card("response"))
+                    app.present_card.reset_mock()
+                    if mutation == "edit":
+                        app.save_visual_note({"id": note["id"], "title": "Edited",
+                                              "body": "New", "strokes": []})
+                    else:
+                        self.assertTrue(app.delete_visual_note(note["id"]))
+                    self.assertIsNone(app.open_response_card("response"))
+                    app.present_card.assert_not_called()
+                    handler = server.Handler.__new__(server.Handler)
+                    handler.app, handler.path = app, "/api/note-cards/open"
+                    handler._trusted_local_request = handler._authorized_api = Mock(return_value=True)
+                    handler._body = Mock(return_value={"latest": True})
+                    handler._json = Mock()
+                    handler.do_POST()
+                    self.assertEqual(handler._json.call_args.args[1], 404)
+                    app.present_card.assert_not_called()
+
     def test_memory_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

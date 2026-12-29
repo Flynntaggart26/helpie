@@ -680,6 +680,7 @@ class App:
         self._paper_thread = None
         self._recall_choice = None
         self._paper_answers = {}
+        self._paper_note_links = {}
         self._response_cards = {}
         self._card_speech = {}
         self._speech_schedule_lock = threading.RLock()
@@ -1568,6 +1569,10 @@ class App:
 
     def open_response_card(self, response_id, *, card_id=None, revision=None):
         """Reuse a live card for this chat, or create one from the retained answer."""
+        with getattr(self, "_recall_lock", nullcontext()):
+            return self._open_response_card(response_id, card_id=card_id, revision=revision)
+
+    def _open_response_card(self, response_id, *, card_id=None, revision=None):
         with self._paper_lock:
             response = self._paper_answers.get(response_id) if isinstance(response_id, str) else None
             existing_id = getattr(self, "_response_cards", {}).get(response_id) if response else None
@@ -1593,6 +1598,10 @@ class App:
                 return True
             return False
         return self.present_card(**answer, thread=thread, response_id=response_id)
+
+    def _latest_paper_response_id(self, answer):
+        """Find the retained response for a latest-answer card while holding the paper lock."""
+        return next((ident for ident, (_, value) in self._paper_answers.items() if value is answer), None)
 
     def recalled_visual_note(self, thread):
         """Resolve only a live saved note in the currently selected chat."""
@@ -1627,6 +1636,14 @@ class App:
                 self._invalidate_note_cards(note["id"])
             if card:
                 visual_notes.bind_card_note(card["id"], body.get("id") or "", note["id"])
+                response_id = card.get("response_id")
+                if response_id and card.get("note_id") == note["id"] and not card.get("retired"):
+                    with self._paper_lock:
+                        if response_id in self._paper_answers:
+                            links = getattr(self, "_paper_note_links", None)
+                            if links is None:
+                                self._paper_note_links = links = {}
+                            links.setdefault(response_id, set()).add(note["id"])
             if remember:
                 try:
                     note["lesson_linked"] = self.history.remember_note(card["thread"], note["id"])
@@ -1645,16 +1662,25 @@ class App:
             return removed
 
     def _invalidate_note_cards(self, note_id):
-        for item in visual_notes.invalidate_note_cards(note_id):
+        invalidated = visual_notes.invalidate_note_cards(note_id)
+        responses = set()
+        for item in invalidated:
             card = visual_notes.get_card(item["card_id"])
             response_id = card.get("response_id") if card else None
             if response_id:
-                with self._paper_lock:
-                    answer = self._paper_answers.pop(response_id, None)
-                    self._response_cards.pop(response_id, None)
-                    if answer and answer[1] is self._paper_answer:
-                        self._paper_answer, self._paper_thread = None, None
+                responses.add(response_id)
             self.bus.push({"type": "card_invalidated", **item})
+        if not responses and not getattr(self, "_paper_note_links", {}):
+            return
+        with self._paper_lock:
+            links = getattr(self, "_paper_note_links", {})
+            responses.update(response_id for response_id, notes in links.items() if note_id in notes)
+            for response_id in responses:
+                answer = self._paper_answers.pop(response_id, None)
+                self._response_cards.pop(response_id, None)
+                links.pop(response_id, None)
+                if answer and answer[1] is self._paper_answer:
+                    self._paper_answer, self._paper_thread = None, None
 
     def _suggestion_card(self, response_id, thread):
         with self._paper_lock:
@@ -1832,16 +1858,18 @@ class App:
                 answer = self.brain.handle(user_text, allow_screen_capture=False, source=source,
                                            cancel_event=cancel_event, lesson_context=recall, **thread_args)
             elif paper_request:
-                with self._paper_lock:
-                    previous = self._paper_answer if self._paper_thread == thread else None
-                if not previous:
-                    answer = "There is no recent answer to put on paper yet."
-                else:
-                    try:
-                        opened = self.present_card(**previous, thread=thread)
-                    except ValueError:
-                        opened = False
-                    answer = "Opened the paper card." if opened else "I could not open the paper card."
+                with getattr(self, "_recall_lock", nullcontext()):
+                    with self._paper_lock:
+                        previous = self._paper_answer if self._paper_thread == thread else None
+                        previous_id = self._latest_paper_response_id(previous) if previous else None
+                    if not previous:
+                        answer = "There is no recent answer to put on paper yet."
+                    else:
+                        try:
+                            opened = self.present_card(**previous, thread=thread, response_id=previous_id)
+                        except ValueError:
+                            opened = False
+                        answer = "Opened the paper card." if opened else "I could not open the paper card."
             elif geometry:
                 lesson, item = geometry
                 lesson = teaching_profile.present(lesson, getattr(self, "cfg", {}).get("teaching_v1"))
@@ -1923,7 +1951,9 @@ class App:
                     response_id = uuid.uuid4().hex
                     self._paper_answers[response_id] = (thread, self._paper_answer)
                     if len(self._paper_answers) > 128:
-                        del self._paper_answers[next(iter(self._paper_answers))]
+                        expired = next(iter(self._paper_answers))
+                        del self._paper_answers[expired]
+                        getattr(self, "_paper_note_links", {}).pop(expired, None)
             # A note dictated or typed to the companion also gets its own paper.
             note = re.fullmatch(r"\s*(?:take a note|make a note|note that|add a note|not al)[:\s]+(.+)",
                                 user_text, re.I | re.S)
@@ -2992,13 +3022,15 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 note_id = body.get("note_id")
                 if body.get("latest") is True:
-                    with app._paper_lock:
-                        latest = (app._paper_answer if app._paper_thread == app.history.current else None)
-                        thread = app._paper_thread
-                    if not latest:
-                        self._json({"error": "No recent answer."}, 404)
-                        return
-                    opened = app.present_card(**latest, thread=thread)
+                    with getattr(app, "_recall_lock", nullcontext()):
+                        with app._paper_lock:
+                            latest = (app._paper_answer if app._paper_thread == app.history.current else None)
+                            thread = app._paper_thread
+                            response_id = app._latest_paper_response_id(latest) if latest else None
+                        if not latest:
+                            self._json({"error": "No recent answer."}, 404)
+                            return
+                        opened = app.present_card(**latest, thread=thread, response_id=response_id)
                 elif note_id:
                     note = visual_notes.get_note(note_id)
                     if not note:

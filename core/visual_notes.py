@@ -100,8 +100,10 @@ def create_card(title: str, body: str, visual_items: object = None,
             "visual_items": items, "strokes": marks}
     if isinstance(thread, str) and thread:
         card["thread"] = thread
-    if isinstance(response_id, str) and type(turn) is int:
-        card["response_id"], card["turn"] = response_id, turn
+    if isinstance(response_id, str) and response_id:
+        card["response_id"] = response_id
+        if type(turn) is int:
+            card["turn"] = turn
     if note_id:
         if not isinstance(note_id, str) or not _ID_RE.fullmatch(note_id):
             raise ValueError("Invalid visual note ID.")
