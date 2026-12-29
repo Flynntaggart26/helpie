@@ -6,6 +6,7 @@ The newest chat is what the UI restores on launch.
 from __future__ import annotations
 
 import datetime as dt
+import copy
 import json
 import threading
 import uuid
@@ -181,7 +182,7 @@ class History:
             self.chats = self.chats[:MAX_CHATS]
             self.current = chat["id"]
             self._save()
-            return dict(chat)
+            return copy.deepcopy(chat)
 
     def current_chat(self) -> dict:
         with self._lock:
@@ -266,7 +267,7 @@ class History:
         with self._lock:
             for chat in self.chats:
                 if chat["id"] == chat_id:
-                    return dict(chat)
+                    return copy.deepcopy(chat)
         return None
 
     def select(self, chat_id: str) -> Optional[dict]:
@@ -274,7 +275,7 @@ class History:
             for chat in self.chats:
                 if chat["id"] == chat_id:
                     self.current = chat_id
-                    return dict(chat)
+                    return copy.deepcopy(chat)
         return None
 
     def delete(self, chat_id: str) -> bool:
@@ -284,6 +285,9 @@ class History:
             if len(self.chats) == before:
                 return False
             if self.current == chat_id:
-                self.current = self.chats[0]["id"] if self.chats else None
+                if not self.chats:
+                    self.new_chat_locked()
+                    return True
+                self.current = self.chats[0]["id"]
             self._save()
             return True

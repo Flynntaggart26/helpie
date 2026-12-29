@@ -41,7 +41,7 @@ class OllamaStartupTests(unittest.TestCase):
         def start(*args, **kwargs):
             started.set()
             return proc
-        with patch.object(llm, "_ollama_ready", side_effect=lambda: started.is_set()), \
+        with patch.object(llm, "_ollama_ready", side_effect=lambda deadline: started.is_set()), \
              patch.object(llm, "_ollama_executable", return_value=Path(self.temp.name) / "ollama.exe"), \
              patch.object(llm.subprocess, "Popen", side_effect=start) as launch:
             with ThreadPoolExecutor(max_workers=2) as pool:

@@ -1486,7 +1486,12 @@ async function startListening(reason = "chat") {
 }
 
 
-function showChat(chat, after = 0) {
+let chatSelectionAfter = -1;
+
+function applyChatSelection(chat, after = 0) {
+  if (!chat || !chat.id || after < chatSelectionAfter) return false;
+  if (after === chatSelectionAfter && state.currentChat === chat.id) return true;
+  chatSelectionAfter = after;
   streamView.reset(after);
   streamView.resume();
   nextSuggestion.clear();
@@ -1495,24 +1500,21 @@ function showChat(chat, after = 0) {
   $("messages").innerHTML = "";
   (chat.messages || []).forEach((msg) => addMessage(msg.role, msg.text));
   setStatus("idle");
+  return true;
+}
+
+function showChat(chat, after = 0) {
+  if (!applyChatSelection(chat, after)) return;
   const requested = new URLSearchParams(location.search).get("view");
   if (requested && document.getElementById("view-" + requested)) setView(requested);
   else setView("chat");
 }
 
 async function newChat() {
-  streamView.reset();
-  nextSuggestion.clear();
-  state.currentChat = null;
-  $("messages").innerHTML = "";
-  loadChatRecall();
-  setView("chat");
-  $("input").focus();
   try {
     const data = await api("/api/new_chat", { method: "POST", body: "{}" });
-    if (data.chat) state.currentChat = data.chat.id;
-    streamView.reset(data.event_after);
-    streamView.resume();
+    if (data.chat) showChat(data.chat, data.event_after);
+    $("input").focus();
   } catch (error) {
     toast("Could not start a new chat.");
   }
@@ -2284,6 +2286,10 @@ function handleEvent(event) {
       break;
     case "history":
       renderRecent(event.chats || []);
+      break;
+    case "chat_selected":
+      applyChatSelection(event.chat, event.id);
+      renderRecent();
       break;
     case "reminders":
       renderReminders(event.reminders || []);
@@ -4431,7 +4437,9 @@ async function boot() {
     renderReminders(state.reminders);
     renderMemory(state.memory);
     if (data.chat && data.chat.messages && data.chat.messages.length) {
-      showChat(data.chat);
+      showChat(data.chat, data.last_event || 0);
+    } else {
+      chatSelectionAfter = data.last_event || 0;
     }
   } catch (error) {
     toast("Could not connect to Helpie's local server.");

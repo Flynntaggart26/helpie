@@ -8,11 +8,12 @@ import http.client
 import io
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -31,10 +32,93 @@ class StreamInterrupted(Exception):
     """A stream ended without a complete response."""
 
 
-def _stream_lines(response, cancel):
+_STREAM_TIMEOUT = 45
+_OLLAMA_STREAM_TIMEOUT = 240
+_STREAM_MAX_BYTES = 1_048_576
+_STREAM_MAX_CHARS = 65_536
+_STREAM_OPEN_SLOTS = threading.BoundedSemaphore(8)
+
+
+def _check_stream_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise StreamInterrupted()
+
+
+def _open_stream(url, deadline, cancel, **kwargs):
+    """Bound even a response whose HTTP headers arrive a byte at a time."""
+    if not _STREAM_OPEN_SLOTS.acquire(blocking=False):
+        raise StreamInterrupted()
+    done = threading.Event()
+    lock = threading.Lock()
+    result = {}
+
+    def open_response():
+        try:
+            response = requests.post(url, **kwargs)
+            with lock:
+                if result.get("abandoned"):
+                    response.close()
+                else:
+                    result["response"] = response
+        except Exception as exc:
+            with lock:
+                result["error"] = exc
+        finally:
+            _STREAM_OPEN_SLOTS.release()
+            done.set()
+
+    try:
+        threading.Thread(target=open_response, daemon=True).start()
+    except RuntimeError:
+        _STREAM_OPEN_SLOTS.release()
+        raise
+    while not done.wait(min(0.05, max(0, deadline - time.monotonic()))):
+        if cancel.is_set() or time.monotonic() >= deadline:
+            with lock:
+                result["abandoned"] = True
+                if "response" in result:
+                    result.pop("response").close()
+            raise StreamInterrupted()
+    with lock:
+        response = result.get("response")
+        if cancel.is_set() or time.monotonic() >= deadline:
+            if response is not None:
+                response.close()
+            raise StreamInterrupted()
+        if "error" in result:
+            raise result["error"]
+        return response
+
+
+@contextmanager
+def _stream_socket_deadline(response, deadline):
+    """Interrupt a blocked body read at the absolute deadline."""
+    raw = getattr(response, "raw", None)
+    fp = getattr(getattr(raw, "_fp", None), "fp", None)
+    sock = getattr(getattr(fp, "raw", None), "_sock", None)
+    timer = None
+    if isinstance(sock, socket.socket):
+        def interrupt():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(max(0, deadline - time.monotonic()), interrupt)
+        timer.daemon = True
+        timer.start()
+    try:
+        _check_stream_deadline(deadline)
+        yield
+    finally:
+        if timer is not None:
+            timer.cancel()
+
+
+def _stream_lines(response, cancel, deadline=None):
     decoder = codecs.getincrementaldecoder("utf-8")()
     pending = []
     size = 0
+    total = 0
     read1 = getattr(getattr(response, "raw", None), "read1", None)
 
     def chunks():
@@ -50,8 +134,12 @@ def _stream_lines(response, cancel):
             yield from response.iter_content(chunk_size=1)
 
     for chunk in chunks():
+        _check_stream_deadline(deadline)
         if cancel.is_set():
             return
+        total += len(chunk)
+        if total > _STREAM_MAX_BYTES:
+            raise StreamInterrupted()
         lines = decoder.decode(chunk).split("\n")
         for index, fragment in enumerate(lines):
             pending.append(fragment)
@@ -218,15 +306,22 @@ def list_ollama_models(url: str) -> list[dict] | None:
         return None
 
 
-def _ollama_ready() -> bool:
+def _ollama_ready(deadline: float) -> bool:
     """Check the local Ollama service without proxies or redirects."""
-    connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=0.5)
+    deadline = min(deadline, time.monotonic() + 0.5)
+    connection = http.client.HTTPConnection("127.0.0.1", 11434)
     try:
+        connection.timeout = _remaining_timeout(deadline)
+        connection.connect()
+        connection.sock = _DeadlineSocket(connection.sock, deadline)
         connection.request("GET", "/api/version")
         response = connection.getresponse()
         if response.status != 200:
             return False
-        data = json.loads(response.read(4097))
+        raw = response.read(4097)
+        if len(raw) > 4096:
+            return False
+        data = json.loads(raw)
         return isinstance(data, dict) and isinstance(data.get("version"), str) and bool(data["version"])
     except (OSError, ValueError, http.client.HTTPException):
         return False
@@ -258,10 +353,11 @@ def ensure_local(url: str, enabled: bool, *, authorized=None) -> str:
             r"http://(?:127\.0\.0\.1|localhost):11434/?", url, re.IGNORECASE):
         return "remote"
     with _ollama_lock:
+        deadline = time.monotonic() + _OLLAMA_START_TIMEOUT
         with ollama_authority_lock:
             if authorized is not None and not authorized():
                 return "disabled"
-        if _ollama_ready():
+        if _ollama_ready(deadline):
             return "ready"
         if _ollama_process is not None and _ollama_process.poll() is not None:
             _ollama_process = None
@@ -273,7 +369,12 @@ def ensure_local(url: str, enabled: bool, *, authorized=None) -> str:
                 if authorized is not None and not authorized():
                     return "disabled"
                 try:
-                    env = dict(os.environ, OLLAMA_HOST="127.0.0.1:11434")
+                    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+                               "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                               "PROGRAMDATA", "SYSTEMDRIVE", "OLLAMA_MODELS"}
+                    env = {key.upper(): value for key, value in os.environ.items()
+                           if key.upper() in allowed}
+                    env["OLLAMA_HOST"] = "127.0.0.1:11434"
                     _ollama_process = subprocess.Popen(
                         [str(executable), "serve"], shell=False, env=env,
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -281,9 +382,8 @@ def ensure_local(url: str, enabled: bool, *, authorized=None) -> str:
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 except OSError:
                     return "retry"
-        deadline = time.monotonic() + _OLLAMA_START_TIMEOUT
         while time.monotonic() < deadline:
-            if _ollama_ready():
+            if _ollama_ready(deadline):
                 return "ready"
             if _ollama_process.poll() is not None:
                 _ollama_process = None
@@ -512,10 +612,15 @@ class Brain:
                     "temperature": 0.75, "max_tokens": 500, "stream": True})
         response = None
         parts = []
+        size = 0
         complete = False
+        deadline = time.monotonic() + (_OLLAMA_STREAM_TIMEOUT if ollama else _STREAM_TIMEOUT)
+        guards = ExitStack()
         try:
-            response = requests.post(base + ("/api/chat" if ollama else "/chat/completions"),
-                                     headers=headers, json=payload, stream=True, timeout=(5, 240 if ollama else 45))
+            response = _open_stream(base + ("/api/chat" if ollama else "/chat/completions"),
+                                    deadline, cancel, headers=headers, json=payload, stream=True,
+                                    timeout=(5, 240 if ollama else 45))
+            guards.enter_context(_stream_socket_deadline(response, deadline))
             if response.status_code in {404, 405, 415, 501} or (
                     response.status_code == 400 and _unsupported_stream_error(response, cancel)):
                 raise StreamUnavailable()
@@ -524,7 +629,7 @@ class Brain:
             content_type = response.headers.get("Content-Type", "")
             if isinstance(content_type, str) and content_type.split(";", 1)[0].strip().lower() == "application/json":
                 raise StreamUnavailable()
-            for line in _stream_lines(response, cancel):
+            for line in _stream_lines(response, cancel, deadline):
                 if cancel.is_set():
                     return
                 if not line or (not ollama and not line.startswith("data:")):
@@ -543,12 +648,17 @@ class Brain:
                     content = (choice.get("delta") or {}).get("content", "")
                     complete = choice.get("finish_reason") is not None
                 if isinstance(content, str) and content:
+                    size += len(content)
+                    if size > _STREAM_MAX_CHARS:
+                        raise StreamInterrupted()
                     parts.append(content)
                     yield content
+                    _check_stream_deadline(deadline)
                 if complete:
                     break
             if cancel.is_set():
                 return
+            _check_stream_deadline(deadline)
             if not complete or not "".join(parts).strip():
                 raise StreamInterrupted()
             with self._history_lock:
@@ -556,12 +666,17 @@ class Brain:
                     history.extend([{"role": "user", "text": text},
                                     {"role": "model", "text": "".join(parts).strip()}])
                     del history[:-12]
-        except (StreamUnavailable, StreamInterrupted):
+        except StreamInterrupted:
+            if cancel.is_set():
+                return
+            raise
+        except StreamUnavailable:
             raise
         except (requests.RequestException, Urllib3HTTPError, OSError, ValueError, TypeError, AttributeError, UnicodeError) as exc:
             if not cancel.is_set():
                 raise StreamInterrupted() from exc
         finally:
+            guards.close()
             if response is not None:
                 response.close()
 

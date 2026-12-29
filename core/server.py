@@ -3129,7 +3129,8 @@ class Handler(BaseHTTPRequestHandler):
             app.brain.pending = None
             chat = app.history.new_chat()
             app.bus.push({"type": "history", "chats": app.history.list_chats()})
-            self._json({"ok": True, "chat": chat, "event_after": app.bus.last_id()})
+            after = app.bus.push({"type": "chat_selected", "chat": chat})
+            self._json({"ok": True, "chat": chat, "event_after": after})
             return
         if path == "/api/history/select":
             chat = app.history.select(str(body.get("id", "")))
@@ -3141,18 +3142,22 @@ class Handler(BaseHTTPRequestHandler):
             app.brain.llm.reset()
             app.brain.pending = None
             app.bus.push({"type": "history", "chats": app.history.list_chats()})
-            self._json({"ok": True, "chat": chat, "event_after": app.bus.last_id()})
+            after = app.bus.push({"type": "chat_selected", "chat": chat})
+            self._json({"ok": True, "chat": chat, "event_after": after})
             return
         if path == "/api/history/delete":
             chat_id = str(body.get("id", ""))
             was_current = chat_id == app.history.current
             removed = app.history.delete(chat_id)
             if removed:
-                app.brain.llm.reset()
                 if was_current:
                     app.cancel_turns()
                     app.brain.cancel_model_proposal()
+                    app.brain.llm.reset()
+                    app.brain.pending = None
             app.bus.push({"type": "history", "chats": app.history.list_chats()})
+            if removed and was_current:
+                app.bus.push({"type": "chat_selected", "chat": app.history.get(app.history.current)})
             self._json({"ok": removed})
             return
         if path == "/api/reminders/delete":
