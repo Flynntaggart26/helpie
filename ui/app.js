@@ -1617,6 +1617,7 @@ function applySettings() {
   $("set-ollama-url").value = s.ollama_url || "http://localhost:11434";
   $("set-ollama-model").value = s.ollama_model || "llama3.2";
   $("set-ollama-auto-start").checked = s.ollama_auto_start === true;
+  resetOllamaModels();
   refreshOllamaStatus();
 
   // OpenAI-compatible settings
@@ -1635,6 +1636,86 @@ function applySettings() {
 
 let ollamaStatusTimer = null;
 let ollamaStatusRequest = 0;
+let ollamaModelsRequest = 0;
+let ollamaModels = [];
+
+function resetOllamaModels() {
+  ++ollamaModelsRequest;
+  ollamaModels = [];
+  $("ollama-models-list").replaceChildren();
+  $("ollama-models-list").disabled = true;
+  $("ollama-model-apply").disabled = true;
+  $("ollama-models-status").textContent = "Search the saved local address for installed models.";
+}
+
+function renderOllamaModels() {
+  const list = $("ollama-models-list");
+  const vision = $("ollama-vision-only").checked;
+  const compatible = ollamaModels.filter(model => !vision || model.capabilities?.includes("vision"));
+  list.replaceChildren();
+  const saved = $("set-ollama-model").value.trim();
+  const suggested = compatible.some(model => model.name === saved)
+    ? saved : compatible.length === 1 ? compatible[0].name : "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Choose a model";
+  list.append(placeholder);
+  for (const model of compatible) {
+    const option = document.createElement("option");
+    option.value = model.name;
+    option.textContent = model.name;
+    list.append(option);
+  }
+  list.value = suggested;
+  list.disabled = !compatible.length;
+  $("ollama-model-apply").disabled = !suggested;
+  $("ollama-models-status").textContent = compatible.length
+    ? "Choose a model, then save settings to keep it."
+    : "No compatible installed models found.";
+}
+
+async function findOllamaModels() {
+  resetOllamaModels();
+  const request = ollamaModelsRequest;
+  const url = $("set-ollama-url").value.trim() || "http://localhost:11434";
+  if (url !== (state.settings?.ollama_url || "http://localhost:11434")) {
+    $("ollama-models-status").textContent = "Save the local address before searching.";
+    return;
+  }
+  $("ollama-models-status").textContent = "Searching installed models…";
+  try {
+    const data = await api("/api/ollama/models", {
+      method: "POST", body: JSON.stringify({ vision: $("ollama-vision-only").checked }),
+    });
+    if (request !== ollamaModelsRequest) return;
+    ollamaModels = Array.isArray(data.models) ? data.models : [];
+    renderOllamaModels();
+  } catch (error) {
+    if (request === ollamaModelsRequest)
+      $("ollama-models-status").textContent = "Could not read models from the saved local address.";
+  }
+}
+
+function useOllamaModel() {
+  const selected = $("ollama-models-list").value;
+  if (!ollamaModels.some(model => model.name === selected
+      && (!$("ollama-vision-only").checked || model.capabilities?.includes("vision")))) return;
+  $("set-ollama-model").value = selected;
+  $("ollama-models-status").textContent = "Model selected. Save settings to keep it.";
+}
+
+function bindOllamaModelSettings() {
+  $("ollama-models-refresh").addEventListener("click", findOllamaModels);
+  $("ollama-vision-only").addEventListener("change", () => {
+    if (ollamaModels.length) renderOllamaModels();
+  });
+  $("ollama-models-list").addEventListener("change", () => {
+    $("ollama-model-apply").disabled = !$("ollama-models-list").value;
+  });
+  $("set-ollama-url").addEventListener("input", resetOllamaModels);
+  $("ollama-model-apply").addEventListener("click", useOllamaModel);
+}
+
 async function refreshOllamaStatus() {
   const request = ++ollamaStatusRequest;
   clearTimeout(ollamaStatusTimer);
@@ -2722,6 +2803,7 @@ function bind() {
     event.preventDefault();
     window.open("https://ollama.com/download", "_blank");
   });
+  bindOllamaModelSettings();
   $("ollama-start-retry").addEventListener("click", async () => {
     try {
       await api("/api/ollama/retry", { method: "POST", body: "{}" });

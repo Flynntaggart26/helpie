@@ -2729,6 +2729,17 @@ class Handler(BaseHTTPRequestHandler):
             audit.log("Retried local Ollama startup", source="settings")
             self._json({"status": app.request_ollama_start()})
             return
+        if path == "/api/ollama/models":
+            # Only inspect the saved local address. This route never starts or downloads a model.
+            vision = body.get("vision") is True
+            models = llm.list_ollama_models(app.cfg.get("ollama_url", ""))
+            audit.log("Checked installed local Ollama models", ok=models is not None, source="settings")
+            if models is None:
+                self._json({"error": "Could not read installed models from the saved local address."}, 503)
+            else:
+                self._json({"models": models, "suggested": llm.select_model(
+                    app.cfg.get("ollama_model", ""), models, vision)})
+            return
         if path == "/api/settings":
             try:
                 settings = app.update_settings(body)
@@ -2926,8 +2937,8 @@ class Handler(BaseHTTPRequestHandler):
             if not names:
                 self._json({"error": "Use only reviewed application names in the requested order."}, 400)
                 return
-            llm = app.brain.llm
-            if not llm.available:
+            model_client = app.brain.llm
+            if not model_client.available:
                 self._json({"error": "Configure an AI provider before requesting a proposal."}, 503)
                 return
             if (app.desktop_tasks.status()["state"] in {"running", "stopping"}
@@ -2935,7 +2946,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "Finish the existing desktop review or task first."}, 409)
                 return
             try:
-                raw = llm.propose_desktop_apps(names)
+                raw = model_client.propose_desktop_apps(names)
                 steps = desktop_plan.model_steps(raw, names)
                 if not steps:
                     raise ValueError("Unverified proposal.")

@@ -26,6 +26,77 @@ _ollama_process = None
 _OLLAMA_START_TIMEOUT = 10.0
 
 
+def select_model(saved: str, models: list[dict], vision: bool) -> str | None:
+    """Keep a compatible saved model, or suggest the sole compatible model."""
+    names = []
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        name = model.get("name")
+        capabilities = model.get("capabilities")
+        if (not isinstance(name, str) or not name or len(name) > 256
+                or (vision and (not isinstance(capabilities, list) or "vision" not in capabilities))):
+            continue
+        if name not in names:
+            names.append(name)
+    if saved in names:
+        return saved
+    return names[0] if len(names) == 1 else None
+
+
+def list_ollama_models(url: str) -> list[dict] | None:
+    """Read installed models and capabilities from loopback only, without redirects."""
+    if not isinstance(url, str):
+        return None
+    match = re.fullmatch(r"http://(localhost|127\.0\.0\.1)(?::([0-9]{1,5}))?/?", url, re.I)
+    if not match:
+        return None
+    port = int(match.group(2) or 80)
+    if not 1 <= port <= 65535:
+        return None
+
+    deadline = time.monotonic() + 8
+
+    def request(method: str, path: str, payload=None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=min(2, remaining))
+        try:
+            body = json.dumps(payload).encode("utf-8") if payload is not None else None
+            connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError("Unexpected Ollama response")
+            raw = response.read(1_048_577)
+            if len(raw) > 1_048_576:
+                raise ValueError("Ollama response too large")
+            return json.loads(raw)
+        finally:
+            connection.close()
+
+    try:
+        data = request("GET", "/api/tags")
+        entries = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(entries, list) or len(entries) > 64:
+            return None
+        result = []
+        seen = set()
+        for entry in entries:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or not name or len(name) > 256 or name in seen:
+                continue
+            seen.add(name)
+            details = request("POST", "/api/show", {"model": name})
+            capabilities = details.get("capabilities") if isinstance(details, dict) else None
+            result.append({"name": name, "capabilities": [
+                item for item in capabilities if isinstance(item, str)
+            ] if isinstance(capabilities, list) else []})
+        return result
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
 def _ollama_ready() -> bool:
     """Check the local Ollama service without proxies or redirects."""
     connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=0.5)

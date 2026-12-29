@@ -782,6 +782,14 @@
                   <input id="set-ollama-model" class="wide" type="text" placeholder="llama3.2" />
                   <p class="page-help">For screen reading, choose a vision model such as gemma4. The default llama3.2 model is text-only.</p>
                 </div>
+                <div class="form-block">
+                  <button id="ollama-models-refresh" type="button">Find installed models</button>
+                  <label class="page-label"><input id="ollama-vision-only" type="checkbox" /> Vision models only</label>
+                  <label class="page-label" for="ollama-models-list">Installed models</label>
+                  <select id="ollama-models-list" class="wide" disabled></select>
+                  <button id="ollama-model-apply" type="button" disabled>Use selected model</button>
+                  <p id="ollama-models-status" class="page-help" role="status">Search the saved local address for installed models.</p>
+                </div>
                 <div class="split-row">
                   <div class="split-text"><label class="split-label" for="set-ollama-auto-start">Start Ollama automatically</label>
                     <span class="split-desc">Allow Helpie to start the installed Ollama service on this PC when Ollama is selected.</span></div>
