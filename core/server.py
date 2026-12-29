@@ -1118,15 +1118,17 @@ class App:
                 allowed = pending[1]
                 selected = next((row for row in data if index < len(allowed)
                                  and row["id"] == allowed[index]), None)
-                return ([selected] if selected else []), None
+                return (lesson_recall.select([selected], "Explain that again") if selected else []), None
             title = " ".join(text.strip().split()).casefold()
             matching = [row for row in data if row["id"] in pending[1]
                         and row["title"].casefold() == title]
             if len(matching) == 1:
-                return matching, None
+                return lesson_recall.select(matching, "Explain that again"), None
         if not lesson_recall.is_followup(text) or not data:
             return [], None
         selected = lesson_recall.select(data, text)
+        if not selected:
+            return [], None
         if len(selected) == 1:
             return selected, None
         with self._paper_lock:
