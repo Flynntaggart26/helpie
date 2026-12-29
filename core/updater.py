@@ -9,6 +9,8 @@ Flow (same idea as the Plot repo):
 from __future__ import annotations
 
 import io
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -35,6 +37,39 @@ API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 APP_DIR = config.APP_DIR
 VERSION_FILE = APP_DIR / "VERSION"
 SKIP_DIRS = {"data", ".git", "__pycache__", ".venv", "venv", "node_modules"}
+
+
+def _sha256_value(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        return ""
+    return value.lower()
+
+
+def verify_candidate(path: Path, expected_sha256: str) -> bool:
+    """Verify a downloaded file against the digest from the release record."""
+    expected = _sha256_value(expected_sha256)
+    if not expected:
+        return False
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as candidate:
+            for chunk in iter(lambda: candidate.read(1 << 18), b""):
+                digest.update(chunk)
+        return hmac.compare_digest(digest.hexdigest(), expected)
+    except (OSError, ValueError):
+        return False
+
+
+def _asset_digest(asset: dict, notes: str) -> str:
+    """Read GitHub's asset digest, or the exact filename row in release notes."""
+    digest = asset.get("digest")
+    if digest:
+        return _sha256_value(digest.removeprefix("sha256:")) if isinstance(digest, str) and digest.startswith("sha256:") else ""
+    name = asset.get("name")
+    if not isinstance(name, str) or not name:
+        return ""
+    row = re.search(r"^\|\s*`" + re.escape(name) + r"`(?:\s*\(source\))?\s*\|[^|]*\|\s*([0-9a-fA-F]{64})\s*\|\s*$", notes, re.MULTILINE)
+    return _sha256_value(row.group(1)) if row else ""
 
 
 def current_version() -> str:
@@ -81,7 +116,7 @@ def _is_release_asset(url: str, suffix: str) -> bool:
 
 def check(timeout: float = 8.0) -> dict:
     current = current_version()
-    result = {"current": current, "latest": current, "available": False, "url": "", "installer": "", "notes": "", "error": ""}
+    result = {"current": current, "latest": current, "available": False, "url": "", "installer": "", "url_sha256": "", "installer_sha256": "", "notes": "", "error": ""}
     try:
         response = requests.get(API_LATEST, timeout=timeout, headers={"Accept": "application/vnd.github+json"})
     except requests.RequestException as exc:
@@ -97,18 +132,22 @@ def check(timeout: float = 8.0) -> dict:
     data = response.json()
     tag = str(data.get("tag_name", "")).lstrip("vV")
     result["latest"] = tag or current
-    result["notes"] = (data.get("body") or "").strip()[:800]
+    notes = (data.get("body") or "").strip()
+    result["notes"] = notes[:800]
     result["available"] = is_newer(tag, current)
     for asset in data.get("assets", []):
         name = str(asset.get("name", "")).lower()
         if name.endswith(".exe") and "setup" in name:
             result["installer"] = asset.get("browser_download_url", "")
+            result["installer_sha256"] = _asset_digest(asset, notes)
         if name.endswith(".zip") and name.startswith("helpie"):
             result["url"] = asset.get("browser_download_url", "")
+            result["url_sha256"] = _asset_digest(asset, notes)
     if not result["url"]:
         for asset in data.get("assets", []):
             if str(asset.get("name", "")).lower().endswith(".zip"):
                 result["url"] = asset.get("browser_download_url", "")
+                result["url_sha256"] = _asset_digest(asset, notes)
                 break
     return result
 
@@ -125,13 +164,16 @@ def _apply(url: str, release: dict | None = None) -> dict:
         installer = release.get("installer", "")
         if not release.get("available") or not _is_release_asset(installer, ".exe"):
             return {"ok": False, "message": "No trusted installer is available for this release."}
-        return _apply_installer(installer)
+        return _apply_installer(installer, release.get("installer_sha256", ""))
     expected = release.get("url", "")
     if not release.get("available") or not expected or url != expected or not _is_release_asset(expected, ".zip"):
         return {"ok": False, "message": "The update URL did not match the latest trusted release."}
     try:
         response = requests.get(url, timeout=60)
         response.raise_for_status()
+        expected_digest = _sha256_value(release.get("url_sha256", ""))
+        if not expected_digest or not hmac.compare_digest(hashlib.sha256(response.content).hexdigest(), expected_digest):
+            raise ValueError("Update SHA-256 did not match the release record")
         payload = io.BytesIO(response.content)
         archive = zipfile.ZipFile(payload)
     except Exception as exc:
@@ -173,7 +215,7 @@ def _apply(url: str, release: dict | None = None) -> dict:
     return {"ok": True, "message": f"Updated ({copied} files). Restarting…"}
 
 
-def _apply_installer(url: str) -> dict:
+def _apply_installer(url: str, expected_sha256: str) -> dict:
     """Installed build: fetch the new setup.exe and let it replace this copy.
 
     A running exe cannot overwrite itself, so the installer is launched detached
@@ -181,6 +223,8 @@ def _apply_installer(url: str) -> dict:
     """
     if not _is_release_asset(url, ".exe"):
         return {"ok": False, "message": "The installer URL is not a trusted GitHub release asset."}
+    if not _sha256_value(expected_sha256):
+        return {"ok": False, "message": "The release has no valid installer SHA-256."}
 
     temp_dir = Path(tempfile.gettempdir())
     suffix = uuid.uuid4().hex[:12]
@@ -197,6 +241,8 @@ def _apply_installer(url: str) -> dict:
             is_windows_executable = handle.read(2) == b"MZ"
         if partial.stat().st_size < 2 or not is_windows_executable:
             raise ValueError("GitHub did not return a Windows installer executable")
+        if not verify_candidate(partial, expected_sha256):
+            raise ValueError("Installer SHA-256 did not match the release record")
         partial.replace(target)
     except Exception as exc:
         partial.unlink(missing_ok=True)
@@ -223,7 +269,7 @@ def _apply_installer(url: str) -> dict:
         creation_flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
                           | getattr(subprocess, "CREATE_NO_WINDOW", 0))
         subprocess.Popen(
-            [command_interpreter, "/d", "/c", str(handoff)],
+            [command_interpreter, "/d", "/c", handoff.name],
             cwd=str(temp_dir),
             creationflags=creation_flags,
             close_fds=True,

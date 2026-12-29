@@ -18,6 +18,11 @@ Verify a download with PowerShell:
 Get-FileHash .\__SETUP_NAME__ -Algorithm SHA256
 ```
 
+Helpie checks the downloaded installer against the release SHA-256 before
+starting it. The digest confirms agreement with the GitHub release record.
+Installers are not currently signed, so a compromised release account could
+also replace the published digest.
+
 ## What changed
 
 - Explore illustrated notes with zoomable 2D diagrams and rotatable 3D scenes. Use Front, Side and Top to change the viewing angle.

@@ -111,7 +111,9 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content VERSION).Trim()
-          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          $setups = @(Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe")
+          if ($setups.Count -ne 1) { throw "Expected exactly one installer" }
+          $setup = $setups[0]
           $portable = Get-Item "Helpie_${version}_x64-portable.zip"
           $source = Get-Item "helpie-v$version.zip"
           $notes = Get-Content "packaging/release-notes.md" -Raw
@@ -153,6 +155,9 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $setup $portable $source --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --notes-file "release-notes.md"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             gh release create $tag $setup $portable $source --title "Helpie $tag" --notes-file "release-notes.md"
           }
