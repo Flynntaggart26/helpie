@@ -14,13 +14,21 @@ def _numbers(values, size):
     return tuple(values)
 
 
+def valid_box(box):
+    """Return a finite, positive-area physical rectangle, or None."""
+    values = _numbers(box, 4)
+    if not values or not (values[0] < values[2] and values[1] < values[3]):
+        return None
+    return values
+
+
 def project(selection: dict, xy: tuple, stamps: tuple) -> tuple | None:
     """Map one normalized crop point once, only for an unchanged target."""
     if (not isinstance(selection, dict) or not isinstance(stamps, (tuple, list))
             or len(stamps) != 2 or stamps[0] is None or stamps[0] != stamps[1]):
         return None
-    bounds = _numbers(selection.get("bounds"), 4)
-    region = _numbers(selection.get("region"), 4)
+    bounds = valid_box(selection.get("bounds"))
+    region = valid_box(selection.get("region"))
     point = _numbers(xy, 2)
     if not bounds or not region or not point:
         return None

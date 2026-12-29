@@ -1819,6 +1819,14 @@ class Brain:
                 and not self.cfg.get("companion_live_view_consent", False)):
             return ("Local live screen view is off. Enable it in Settings before asking the "
                     "Ctrl+H companion to read your screen.")
+        # A model or plugin action cannot grant screen access by supplying its own prompt.
+        scope = scribble.capture_scope(
+            self._explicit_screen_request.get(),
+            selection.get("region") if selection and source == "companion" else None,
+            self.cfg.get("screen_context_consent", False),
+        )
+        if scope == "none" or (selection and scope != "region"):
+            return 'Ask directly, for example: “What is on my screen?”'
         if not self.llm.available:
             return ("Screen reading needs a configured AI provider in Settings "
                     "(Ctrl+H -> Settings -> AI Providers).")

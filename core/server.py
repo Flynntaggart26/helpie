@@ -834,10 +834,13 @@ class App:
         crop = info = None
         try:
             def permitted():
-                return (self.cfg.get("screen_context_consent")
-                        and self.cfg.get("companion_live_view_consent")
+                consent = (self.cfg.get("screen_context_consent")
+                           and self.cfg.get("companion_live_view_consent"))
+                return (scribble.capture_scope(False, (selected or {}).get("region"), consent) == "region"
                         and self.scribble.valid(generation))
             selected = self.scribble.selection_for_binding(generation)
+            if not permitted():
+                return
             display = actions.foreground_primary_display()
             def owned():
                 return (selected and display and selected["bounds"] == tuple(display[1])
@@ -1491,7 +1494,8 @@ class App:
             if cancel_event.is_set():
                 return ""
             self._active_turns.add(cancel_event)
-        selection = self.scribble.claim() if source == "companion" else None
+        selection = (self.scribble.claim()
+                     if source == "companion" and selection_applies(user_text) else None)
         metrics = getattr(self, "metrics", None)
         visual_turn = getattr(self, "_visual_turn", None)
         turn = metrics.begin() if metrics and visual_turn else None

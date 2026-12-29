@@ -22,6 +22,15 @@ def refers_to_selection(text: str) -> bool:
     return bool(_DEICTIC.search(text or ""))
 
 
+def capture_scope(explicit: bool, loop: tuple | None, consent: bool) -> str:
+    """Choose the smallest permitted scope from an already validated closed loop."""
+    if not consent:
+        return "none"
+    if focus_target.valid_box(loop):
+        return "region"
+    return "full" if explicit else "none"
+
+
 def region_from_stroke(points, bounds):
     """Accept a single, reasonably closed loop on one display."""
     if len(points) < 8 or not bounds:
@@ -248,8 +257,12 @@ def crop_frame(image: bytes, selection: dict, display_bounds):
     if (not selection or selection.get("status") != "selected" or not display_bounds
             or tuple(selection.get("bounds") or ()) != tuple(display_bounds)):
         return None
-    left, top, right, bottom = display_bounds
-    x1, y1, x2, y2 = selection["region"]
+    bounds = focus_target.valid_box(display_bounds)
+    region = focus_target.valid_box(selection.get("region"))
+    if not bounds or not region:
+        return None
+    left, top, right, bottom = bounds
+    x1, y1, x2, y2 = region
     if not (left <= x1 < x2 <= right and top <= y1 < y2 <= bottom):
         return None
     try:
