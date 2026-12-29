@@ -32,38 +32,46 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install backend dependencies
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-build.txt
-
-      - name: Run Python behavior checks
-        shell: pwsh
-        run: python -m unittest discover -s tests -v
-
-      - name: Build Python sidecar
-        shell: pwsh
-        run: python build_sidecar.py
-
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Check frontend JavaScript syntax
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install backend dependencies
         shell: pwsh
         run: |
-          node --check ui/app.js
+          python -m pip install --upgrade pip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check ui/geometry-edit.js
+          python -m pip install -r requirements-build.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check ui/note-pdf.js
+
+      - name: Run Python behavior checks
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Check frontend JavaScript
+        shell: pwsh
+        run: |
+          Get-ChildItem ui/*.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $tests = @(Get-ChildItem tests/*.cjs | ForEach-Object { $_.FullName })
+          if ($tests.Count -eq 0) { throw "No frontend tests found" }
+          node --test @tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check ui/note-svg.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test tests/test_geometry_edit.cjs tests/test_note_pdf.cjs tests/test_note_svg.cjs tests/test_file_review_display.cjs tests/test_data_action_ui.cjs tests/test_window_review_ui.cjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Tauri's build script requires the sidecar resource even for cargo test.
+      - name: Build Python sidecar
+        shell: pwsh
+        run: python build_sidecar.py
+
+      - name: Run Rust tests
+        shell: pwsh
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Build Tauri installer
         shell: pwsh
@@ -91,6 +99,13 @@ jobs:
           $readme.Replace("__VERSION__", $version) | Set-Content "$stage/README-PORTABLE.txt" -NoNewline
           Compress-Archive -Path "$stage/*" -DestinationPath "Helpie_${version}_x64-portable.zip" -Force
           Write-Host "Created Helpie_${version}_x64-portable.zip"
+
+      - name: Verify release bundle
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION).Trim()
+          python -B build_exe.py --verify-bundle . $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Write release notes
         shell: pwsh

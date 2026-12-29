@@ -27,11 +27,10 @@ sys.path.insert(0, str(ROOT))
 from build_exe import (  # noqa: E402
     CORE_RUNTIME_FILES,
     HIDDEN_IMPORTS,
-    PLUGIN_RUNTIME_FILES,
-    REVIEWED_BUNDLED_PLUGINS,
     UI_RUNTIME_FILES,
     assert_no_local_state,
     assert_porcupine_data,
+    bundled_assets,
 )
 
 # Everything the app reads at runtime. `data/` is deliberately absent: it holds
@@ -120,19 +119,8 @@ def main() -> None:
     cmd.extend(["--collect-binaries", "pvporcupine", "--collect-data", "pvporcupine"])
     for module in EXCLUDES:
         cmd.extend(["--exclude-module", module])
-    for src, dest in DATA_FILES:
-        path = ROOT / src
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing runtime asset: {path}")
+    for path, dest in bundled_assets(DATA_FILES):
         cmd.extend(["--add-data", f"{path};{dest}"])
-
-    # Include plugin code/manifests only; exclude source-tree runtime data.
-    for plugin_id in sorted(REVIEWED_BUNDLED_PLUGINS):
-        for filename in PLUGIN_RUNTIME_FILES:
-            path = ROOT / "plugins" / plugin_id / filename
-            if not path.is_file():
-                raise FileNotFoundError(f"Missing bundled plugin file: {path}")
-            cmd.extend(["--add-data", f"{path};plugins/{plugin_id}"])
 
     cmd.extend(["--collect-submodules", "core"])
     cmd.append(str(ROOT / "helpie.py"))

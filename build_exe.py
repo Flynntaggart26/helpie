@@ -5,11 +5,18 @@ Usage:
 
 Output: dist/Helpie/Helpie.exe
 """
+from __future__ import annotations
+
 import importlib.util
+import json
 import os
+import re
+import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -135,6 +142,110 @@ DATA_FILES = [
 ]
 
 
+def _archive_files(archive: zipfile.ZipFile) -> set[str]:
+    """Validate archive paths and reject private state before reading contents."""
+    files: set[str] = set()
+    seen: set[str] = set()
+    for entry in archive.infolist():
+        name = entry.filename
+        parts = name.rstrip("/").split("/")
+        if (not parts or any(part in {"", ".", ".."} or "\\" in part or ":" in part
+                             for part in parts)
+                or stat.S_ISLNK(entry.external_attr >> 16)):
+            raise ValueError(f"Unsafe archive path: {name}")
+        folded = "/".join(parts).casefold()
+        if folded in seen:
+            raise ValueError(f"Duplicate archive path: {name}")
+        seen.add(folded)
+        lower = [part.casefold() for part in parts]
+        if (lower[0] in {".codex-local", ".codex-attachments", ".git", "data"}
+                or any(lower[i] == "data" and lower[i + 1] in PRIVATE_STATE_NAMES
+                       for i in range(len(lower) - 1))
+                or ("plugins" in lower and lower[-1] in {"settings.json", "history.json"})
+                or lower[-1] in {".env", "settings.json", "history.json", "audit.jsonl"}):
+            raise ValueError(f"Private state in archive: {name}")
+        if not entry.is_dir():
+            files.add(name)
+    return files
+
+
+def _require_archive_files(archive: zipfile.ZipFile, files: set[str], required) -> None:
+    for name in required:
+        if name not in files or archive.getinfo(name).file_size == 0:
+            raise ValueError(f"Missing or empty archive file: {name}")
+
+
+def bundled_assets(data_files):
+    """Yield only enumerated files that resolve inside the checkout."""
+    assets = [*data_files, *((f"plugins/{plugin}/{name}", f"plugins/{plugin}")
+                            for plugin in sorted(REVIEWED_BUNDLED_PLUGINS)
+                            for name in PLUGIN_RUNTIME_FILES)]
+    for src, dest in assets:
+        path = ROOT / src
+        if not path.is_file() or not path.resolve().is_relative_to(ROOT):
+            raise ValueError(f"Missing or external runtime asset: {src}")
+        yield path, dest
+
+
+def verify_bundle(root: Path, version: str) -> None:
+    """Verify the source and portable archives and installer before publication."""
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError("Invalid release version")
+    root = Path(root)
+    source = root / f"helpie-v{version}.zip"
+    portable = root / f"Helpie_{version}_x64-portable.zip"
+    installers = list((root / "src-tauri/target/release/bundle/nsis").glob("*.exe"))
+    if not source.is_file() or not portable.is_file() or len(installers) != 1:
+        raise ValueError("Expected source, portable and exactly one NSIS installer")
+    if not installers[0].stat().st_size:
+        raise ValueError("Empty NSIS installer")
+    runtime = [*(f"ui/{name}" for name in UI_RUNTIME_FILES),
+               *(f"core/{name}" for name in CORE_RUNTIME_FILES),
+               *(f"plugins/{plugin}/{name}" for plugin in sorted(REVIEWED_BUNDLED_PLUGINS)
+                 for name in PLUGIN_RUNTIME_FILES)]
+    try:
+        with zipfile.ZipFile(source) as archive:
+            files = _archive_files(archive)
+            if archive.testzip() is not None:
+                raise ValueError("Corrupt source archive")
+            _require_archive_files(archive, files, ["VERSION", "helpie.py", "build_exe.py",
+                "build_sidecar.py", "requirements.txt", "requirements-build.txt",
+                "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml",
+                "src-tauri/Cargo.lock", *runtime])
+            config = json.loads(archive.read("src-tauri/tauri.conf.json"))
+            cargo = tomllib.loads(archive.read("src-tauri/Cargo.toml").decode("utf-8"))
+            lock = tomllib.loads(archive.read("src-tauri/Cargo.lock").decode("utf-8"))
+            packages = [p for p in lock.get("package", []) if p.get("name") == "helpie"]
+            if (archive.read("VERSION").decode("utf-8-sig").strip() != version
+                    or config.get("version") != version
+                    or cargo.get("package", {}).get("version") != version
+                    or len(packages) != 1 or packages[0].get("version") != version):
+                raise ValueError("Release version mismatch")
+        with zipfile.ZipFile(portable) as archive:
+            files = _archive_files(archive)
+            if archive.testzip() is not None:
+                raise ValueError("Corrupt portable archive")
+            internal = "helpie-core/_internal/"
+            _require_archive_files(archive, files, ["helpie.exe", "basla.bat",
+                "README-PORTABLE.txt", "helpie-core/helpie-core.exe", internal + "VERSION",
+                *(internal + name for name in runtime),
+                *(internal + "pvporcupine/" + name for name in (
+                    "lib/common/porcupine_params.pv",
+                    "resources/keyword_files/windows/jarvis_windows.ppn",
+                    "resources/keyword_files/windows/computer_windows.ppn"))])
+            if archive.read(internal + "VERSION").decode("utf-8-sig").strip() != version:
+                raise ValueError("Portable version mismatch")
+            with zipfile.ZipFile(source) as source_archive:
+                for name in runtime:
+                    # Windows checkouts may use CRLF while git archive uses LF.
+                    bundled = archive.read(internal + name).replace(b"\r\n", b"\n")
+                    source_bytes = source_archive.read(name).replace(b"\r\n", b"\n")
+                    if bundled != source_bytes:
+                        raise ValueError(f"Portable asset differs from source: {name}")
+    except (zipfile.BadZipFile, UnicodeError, json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"Invalid release bundle: {exc}") from exc
+
+
 def build():
     if importlib.util.find_spec("PyInstaller") is None:
         print("ERROR: PyInstaller is missing. Run: python -m pip install -r requirements-build.txt")
@@ -167,21 +278,9 @@ def build():
         cmd.extend(["--hidden-import", imp])
     cmd.extend(["--collect-binaries", "pvporcupine", "--collect-data", "pvporcupine"])
 
-    # Add data files
-    for src, dst in DATA_FILES:
-        src_path = ROOT / src
-        if not src_path.is_file():
-            raise FileNotFoundError(f"Missing runtime asset: {src_path}")
+    # Add only reviewed runtime assets.
+    for src_path, dst in bundled_assets(DATA_FILES):
         cmd.extend(["--add-data", f"{src_path};{dst}"])
-
-    # Only package reviewed plugin source and manifests. Never copy runtime
-    # state such as clipboard history or per-user plugin settings from source.
-    for plugin_id in sorted(REVIEWED_BUNDLED_PLUGINS):
-        for filename in PLUGIN_RUNTIME_FILES:
-            src_path = ROOT / "plugins" / plugin_id / filename
-            if not src_path.is_file():
-                raise FileNotFoundError(f"Missing bundled plugin file: {src_path}")
-            cmd.extend(["--add-data", f"{src_path};plugins/{plugin_id}"])
 
     # Collect core modules. Plugin entry files are loaded from the bundled
     # reviewed asset list above; do not collect arbitrary plugins as modules.
@@ -203,4 +302,14 @@ def build():
 
 
 if __name__ == "__main__":
-    build()
+    if len(sys.argv) > 1 and sys.argv[1] == "--verify-bundle":
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--verify-bundle", type=Path, required=True)
+        parser.add_argument("version")
+        args = parser.parse_args()
+        verify_bundle(args.verify_bundle, args.version)
+        print("Release bundle verified.")
+    else:
+        build()
