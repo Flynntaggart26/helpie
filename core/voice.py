@@ -480,17 +480,17 @@ class Speaker:
             if was_cloud and not self.cloud_consent:
                 self.stop()
 
-    def say(self, text: str, on_piece: Optional[Callable[[str], None]] = None) -> None:
+    def say(self, text: str, on_piece: Optional[Callable[[str], None]] = None) -> bool:
         if os.environ.get("HELPIE_NO_VOICE") == "1":
-            return
+            return False
         text = (text or "").strip()
         if not text:
-            return
+            return False
         pieces = self._split(text, limit=220)
         if on_piece:
             pieces = [chunk for part in re.split(r"(?<=[.!?…])\s+", text[:800])
                       for chunk in self._split(part, limit=220)]
-        self._enqueue([(piece, on_piece) for piece in pieces])
+        return bool(pieces) and self._enqueue([(piece, on_piece) for piece in pieces])
 
     def say_segments(self, pieces, on_start, on_finish=None) -> bool:
         """Queue pre-associated segments. Callbacks follow playback, including failures."""

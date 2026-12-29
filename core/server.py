@@ -917,9 +917,12 @@ class App:
             speaker = getattr(self, "speaker", None)
             if speaker is None:
                 return False
-            return speaker.say_segments(
+            queued = speaker.say_segments(
                 [plan.segments[index][0]], lambda _: None,
                 lambda _, success: session.finished(index, epoch, success))
+            if queued:
+                self._mark_reply_metric("audio")
+            return queued
 
         def halt():
             speaker = getattr(self, "speaker", None)
@@ -1091,13 +1094,10 @@ class App:
         if session:
             self._active_lesson = session
             session.command("play", session.snapshot()["epoch"])
-            if not getattr(self, "_no_voice", True):
-                self._mark_reply_metric("audio")
             return True
         if not plan:
             self._restore_annotation_visibility()
-            self.speaker.say(answer)
-            if answer and not getattr(self, "_no_voice", True):
+            if self.speaker.say(answer):
                 self._mark_reply_metric("audio")
             return True
         segments = plan.segments
@@ -1583,8 +1583,7 @@ class App:
                 self.history.append(role, text, **thread_args)
             self.bus.push({"type": "history", "chats": self.history.list_chats()})
             if (followup or clarification) and (not cancel_event or not cancel_event.is_set()):
-                self.speaker.say(result)
-                if result and not getattr(self, "_no_voice", True):
+                if self.speaker.say(result):
                     self._mark_reply_metric("audio")
             return result
         # Local math and other server-side routes can bypass Brain.handle.

@@ -9,7 +9,6 @@ const state = {
   languages: [],
   lastEvent: 0,
   busy: false,
-  feedbackMs: null,
   chatClosing: false,
   chatHidden: false,
   chatCloseGeneration: 0,
@@ -1364,6 +1363,11 @@ async function testMic() {
 /* ------------------------------------------------------------------ */
 /*  Chat                                                               */
 /* ------------------------------------------------------------------ */
+function recordUiFeedback(submittedAt) {
+  performance.clearMeasures("helpie-ui-feedback");
+  performance.measure("helpie-ui-feedback", {start: submittedAt, end: performance.now()});
+}
+
 async function send() {
   const input = $("input");
   const text = input.value.trim();
@@ -1393,7 +1397,7 @@ async function send() {
     }
     nextSuggestion.clear();
     setStatus("thinking");
-    requestAnimationFrame(() => { state.feedbackMs = performance.now() - submittedAt; });
+    requestAnimationFrame(() => { recordUiFeedback(submittedAt); });
     await api("/api/ask", { method: "POST", body: JSON.stringify({ text, source }) });
   } catch (error) {
     if (!input.value) input.value = text;

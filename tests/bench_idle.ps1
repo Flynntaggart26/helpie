@@ -13,6 +13,23 @@ $saved = @{}
 foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 $process = $null
 
+function Stop-HelpieProcessTree([System.Diagnostics.Process]$OwnedProcess) {
+    if (!$OwnedProcess -or $OwnedProcess.HasExited) { return }
+    # Keep the process handle open while checking its identity and stopping its tree.
+    $null = $OwnedProcess.Handle
+    $current = Get-Process -Id $OwnedProcess.Id -ErrorAction SilentlyContinue
+    if (!$current -or $current.StartTime.ToUniversalTime() -ne $OwnedProcess.StartTime.ToUniversalTime()) {
+        throw 'The owned process identity changed; cleanup was refused.'
+    }
+    if ($OwnedProcess.GetType().GetMethod('Kill', [type[]]@([bool]))) {
+        $OwnedProcess.Kill($true)
+    } else {
+        & (Join-Path $env:SystemRoot 'System32/taskkill.exe') /PID $OwnedProcess.Id /T /F | Out-Null
+        if ($LASTEXITCODE -ne 0 -and !$OwnedProcess.HasExited) { throw 'Could not stop the owned process tree.' }
+    }
+    $null = $OwnedProcess.WaitForExit(5000)
+}
+
 function Initialize-HelpieProcessTree {
     if ('HelpieProcessTree' -as [type]) { return }
     Add-Type -TypeDefinition @'
@@ -137,6 +154,9 @@ try {
         RequestsIncludingProbes = $samples[-1].Requests
     } | Format-List | Out-String | Write-Output
 } finally {
-    if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id -Force }
-    foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+    try {
+        if ($process) { Stop-HelpieProcessTree $process }
+    } finally {
+        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+    }
 }
