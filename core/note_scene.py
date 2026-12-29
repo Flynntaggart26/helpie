@@ -285,6 +285,12 @@ _SUBJECT_LABELS = {
     "heart": r"\b(?:heart|atrium|atria|ventricles?|aorta|valves?)\b",
     "shark": r"\b(?:shark|dorsal fin|pectoral fin|gill slits|caudal fin)\b",
 }
+_SUBJECT_NAMES = {
+    "atom": r"\b(?:atom|atomic)\b",
+    "cone": r"\bcone\b",
+    "heart": r"\bheart\b",
+    "shark": r"\bshark\b",
+}
 
 
 def checked_scene(payload: dict, subject: str) -> dict | None:
@@ -298,7 +304,7 @@ def checked_scene(payload: dict, subject: str) -> dict | None:
         labels = "\n".join(label["text"] for label in scene["labels"])
         if not re.search(_SUBJECT_LABELS[subject], labels, re.I):
             return None
-        if any(re.search(pattern, labels, re.I) for name, pattern in _SUBJECT_LABELS.items() if name != subject):
+        if any(re.search(pattern, labels, re.I) for name, pattern in _SUBJECT_NAMES.items() if name != subject):
             return None
     return scene
 
