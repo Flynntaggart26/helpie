@@ -16,7 +16,7 @@ from ptt_shortcut import PushToTalkGate
 
 class VoiceLocaleTests(unittest.TestCase):
     def test_voice_locale(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".codex-local"):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]):
             self.assertEqual(voice.choose_locale("ekranıma bak please", "en-US"), "tr-TR")
 
     def test_release_at_349_ms_does_not_start(self):

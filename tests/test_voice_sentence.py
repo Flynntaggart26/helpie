@@ -17,7 +17,7 @@ import brain
 
 class VoiceSentenceTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(dir=ROOT / ".codex-local")
+        self.directory = tempfile.TemporaryDirectory(dir=ROOT)
         self.addCleanup(self.directory.cleanup)
         self.environment = patch.dict(os.environ, {
             "HELPIE_NO_VOICE": "1", "HELPIE_DATA_DIR": self.directory.name,

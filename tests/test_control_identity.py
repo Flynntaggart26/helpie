@@ -27,7 +27,7 @@ class ControlIdentityTests(unittest.TestCase):
             adapter.execute(step, snapshot, threading.Event())
 
     def test_control_identity(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / ".codex-local") as directory:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as directory:
             self.assertTrue(Path(directory).is_dir())
             self.assertEqual(check_step((1, 2, "A", "f"), (1, 3, "A", "f"), False), "stop")
             self.assertEqual(check_step((1, 2, "A", "f"), (1, 2, "A", "f"), False), "next")
