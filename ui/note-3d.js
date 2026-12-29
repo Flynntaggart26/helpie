@@ -2,7 +2,8 @@
 (function (root) {
   "use strict";
   const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
-  const viewScale = (root.HelpieViewScale || (typeof require === "function" && require("./scene-view.js"))).viewScale;
+  const {viewScale,placeLabels,hitLabel} = root.HelpieViewScale ||
+    (typeof require === "function" && require("./scene-view.js"));
   const finite = (n, a, b) => typeof n === "number" && Number.isFinite(n) && n >= a && n <= b;
   const vector = (v, a, b) => Array.isArray(v) && v.length === 3 && v.every(n => finite(n, a, b));
   const keys = (v, list) => v && typeof v === "object" && !Array.isArray(v)
@@ -143,29 +144,22 @@
     }).sort((a, b) => a.depth - b.depth);
   }
   function labelBoxes(scene, model, camera, w, h, measure) {
-    const occupied = [], result = [];
+    const result = [];
     for (const label of scene.labels) {
       const [x, y] = project(label.position, model, camera, w, h);
       if (x < 0 || x > w || y < 0 || y > h) continue;
       const title = label.text.length > 36 ? label.text.slice(0, 35) + "…" : label.text;
-      const width = Math.min(w - 8, measure(title) + 16), height = 23;
-      let box;
-      for (const side of [x < w / 2 ? -1 : 1, x < w / 2 ? 1 : -1]) {
-        for (const offset of [0, -27, 27, -54, 54, -81, 81]) {
-          const left = clamp(side < 0 ? x - width - 14 : x + 14, 4, w - width - 4);
-          const top = clamp(y - height / 2 + offset, 4, h - height - 4);
-          const candidate = {left, top, width, height};
-          if (!occupied.some(b => left < b.left+b.width+3 && left+width+3 > b.left
-              && top < b.top+b.height+3 && top+height+3 > b.top)) { box = candidate; break; }
-        }
-        if (box) break;
-      }
-      if (!box) continue;
-      occupied.push(box);
-      result.push({...box, x, y, title, label, endX:clamp(x,box.left,box.left+box.width),
-        endY:clamp(y,box.top,box.top+box.height)});
+      const width = Math.min(Math.max(1,w-8),measure(title)+16), height = 23;
+      result.push({x,y,title,label,preferred:{x:x < w/2 ? x-14-width : x+14,
+        y:y-height/2,width,height}});
     }
-    return result;
+    const boxes=placeLabels(result.map(r=>r.preferred),w,h);
+    return boxes.map((box,i)=>{
+      const {x,y,title,label}=result[i];
+      return {left:box.x,top:box.y,width:box.width,height:box.height,
+        x,y,title,label,number:box.number,hit:box,
+        endX:clamp(x,box.x,box.x+box.width),endY:clamp(y,box.y,box.y+box.height)};
+    });
   }
   function draw(ctx, scene, model, camera, w, h, clear = true, active = null, selected = null) {
     if (clear) ctx.clearRect(0, 0, w, h);
@@ -190,7 +184,9 @@
       ctx.beginPath(); ctx.arc(x,y,2.5,0,Math.PI*2); ctx.fillStyle = "#315b76"; ctx.fill();
       ctx.fillStyle = highlighted ? "#ffe6b9" : "#fffdf5"; ctx.fillRect(left,top,width,height);
       ctx.strokeStyle = highlighted ? "#a34819" : "#9aafbb"; ctx.strokeRect(left,top,width,height);
-      ctx.fillStyle = highlighted ? "#71300d" : "#26394a"; ctx.fillText(title,left+8,top+height/2,width-12);
+      ctx.fillStyle = highlighted ? "#71300d" : "#26394a";
+      if (box.number) { ctx.textAlign="center"; ctx.fillText(String(box.number),left+width/2,top+height/2,width); ctx.textAlign="start"; }
+      else ctx.fillText(title,left+8,top+height/2,width-12);
     }
     return boxes;
   }
@@ -221,16 +217,19 @@
     if (!model) return "";
     const {width:w, height:h, x, y} = frame;
     const escape = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&apos;"})[c]);
-    const parts = [`<svg x="${x}" y="${y}" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" overflow="hidden"><rect width="100%" height="100%" fill="#dbe8ea"/>`];
+    const boxes=labelBoxes(frame.scene,model,frame.scene.camera,w,h,s => s.length*7);
+    const legend=boxes.filter(b=>b.number).map(b=>`${b.number}. ${b.label.text}`);
+    const parts = [`<svg x="${x}" y="${y}" width="${w}" height="${h}" viewBox="0 0 ${w} ${h+legend.length*16}" overflow="hidden"><rect width="100%" height="100%" fill="#dbe8ea"/>`];
     for (const face of projectedFaces(model,frame.scene.camera,w,h)) {
       const points = face.points;
       const color = shade(face.color, ...points.slice(0,3));
       parts.push(`<polygon points="${points.map(p => p.slice(0,2).join(",")).join(" ")}" fill="${color}" stroke="${color}" stroke-width=".65"/>`);
     }
-    for (const b of labelBoxes(frame.scene,model,frame.scene.camera,w,h,s => s.length*7)) {
+    for (const b of boxes) {
       parts.push(`<line x1="${b.x}" y1="${b.y}" x2="${b.endX}" y2="${b.endY}" stroke="#3d6580"/><circle cx="${b.x}" cy="${b.y}" r="2.5" fill="#315b76"/>`);
-      parts.push(`<rect x="${b.left}" y="${b.top}" width="${b.width}" height="${b.height}" fill="#fffdf5" stroke="#9aafbb"/><text x="${b.left+8}" y="${b.top+b.height/2}" dominant-baseline="central" font-family="Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#26394a">${escape(b.title)}</text>`);
+      parts.push(`<rect x="${b.left}" y="${b.top}" width="${b.width}" height="${b.height}" fill="#fffdf5" stroke="#9aafbb"/><text x="${b.left+8}" y="${b.top+b.height/2}" dominant-baseline="central" font-family="Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#26394a">${escape(b.number || b.title)}</text>`);
     }
+    legend.forEach((line,i)=>parts.push(`<text x="8" y="${h+12+i*16}" font-family="Segoe UI, sans-serif" font-size="12" fill="#26394a" textLength="${Math.min(w-16,line.length*7)}" lengthAdjust="spacingAndGlyphs">${escape(line)}</text>`));
     return parts.join("") + "</svg>";
   }
   function mount(doc, scene) {
@@ -303,6 +302,9 @@
       if (!ctx) return;
       ctx.setTransform(dpr,0,0,dpr,0,0);
       paintedBoxes = draw(ctx,viewScene,model,camera,w,h,true,active,selected);
+      if (paintedBoxes.some(b=>b.number))
+        labels.textContent=paintedBoxes.map(b=>`${b.number}. ${b.label.text}`).join(" · ");
+      else labels.textContent=viewScene.labels.map(l=>l.text).join(" · ");
     }
     function schedule() {
       if (!visible || disposed || pending !== null) return;
@@ -342,7 +344,7 @@
     function selectAt(clientX, clientY) {
       const rect = canvas.getBoundingClientRect();
       const x = clientX - (rect.left || 0), y = clientY - (rect.top || 0);
-      const label = paintedBoxes.find(b => x >= b.left && x <= b.left+b.width && y >= b.top && y <= b.top+b.height);
+      const label = paintedBoxes.find(b => hitLabel([b.hit],x,y));
       let part = label?.label.part;
       if (!part) {
         const inside = points => {
@@ -387,7 +389,7 @@
     schedule();
     return figure;
   }
-  const api = {validScene, rotate, mesh, prepare, project, draw, mount, frames, drawFrame, svgFrame};
+  const api = {validScene, rotate, mesh, prepare, project, draw, mount, frames, drawFrame, svgFrame, labelBoxes};
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.HelpieNote3d = api;
 })(globalThis);

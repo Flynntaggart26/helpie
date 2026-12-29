@@ -7,6 +7,8 @@
   const color = c => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c);
   const point = p => Array.isArray(p) && p.length === 2 && p.every(v => num(v));
   const plot = root.HelpieGeometryPlot || (typeof require === "function" ? require("./geometry-plot.js") : null);
+  const placeLabels = (...args) => (root.HelpieViewScale ||
+    (typeof require === "function" && require("./scene-view.js"))).placeLabels(...args);
   const step = v => Number.isInteger(v) && v >= 0 && v <= 31;
   const fields = (v, required, optional = []) => keys(v, [...required, ...optional.filter(k => Object.hasOwn(v,k))]);
   function validDiagram(s) {
@@ -70,13 +72,14 @@
   }
   function fancyLabels(scene,w,h,state,coord) {
     const labels=scene.labels.filter(l=>visible(l,state));
-    const fancy=(geometry(scene) && labels.some(l=>Object.hasOwn(l,"step")))
-      || labels.some(l=>plot.notation(l.text).kind !== "text");
-    if (!fancy) return null;
     const mapped=labels.map(l=>({...l,x:(coord.x+l.x*coord.width)/w,y:(coord.y+l.y*coord.height)/h}));
-    return plot.layoutLabels(mapped,w,h);
+    const boxes=placeLabels(mapped.map(l=>{
+      const size=plot.labelSize(l.text);
+      return {x:l.x*w-size.w/2,y:l.y*h-size.h/2,width:size.w,height:size.h};
+    }),w,h);
+    return boxes.map((b,i)=>({label:mapped[i],box:{x:b.x,y:b.y,w:b.width,h:b.height},number:b.number}));
   }
-  function mathSvg(text, box, color, number) {
+  function mathSvg(text, box, color, number, end = false) {
     const n=plot.notation(number ? String(number) : text);
     const x=box.x+box.w/2, y=box.y+box.h/2;
     const base=`fill="${color}" stroke="#fffdf5" stroke-width="3" paint-order="stroke fill" font-family="Segoe UI, sans-serif" font-size="16" font-weight="600" text-anchor="middle" dominant-baseline="central"`;
@@ -85,6 +88,7 @@
       const left=box.x+2, shift=n.base.length*9;
       return `<g><text x="${left+shift/2}" y="${y+2}" ${base}>${esc(n.base)}</text><text x="${left+shift+3}" y="${y-5}" ${base}>${esc(n.exponent)}</text></g>`;
     }
+    if (end && !number) return `<text x="${box.x+box.w}" y="${y}" ${base.replace('text-anchor="middle"','text-anchor="end"')}>${esc(n.text)}</text>`;
     return `<text x="${x}" y="${y}" ${base}>${esc(n.text)}</text>`;
   }
   function mathDraw(ctx, text, box, color, number) {
@@ -98,7 +102,10 @@
       const left=box.x+2, shift=n.base.length*9;
       ctx.fillText(n.base,left+shift/2,y+2); ctx.font='600 12px "Segoe UI", sans-serif';
       ctx.fillText(n.exponent,left+shift+3,y-5);
-    } else ctx.fillText(n.text,x,y);
+    } else {
+      ctx.strokeStyle="#fffdf5"; ctx.lineWidth=4; ctx.strokeText?.(n.text,x,y);
+      ctx.fillText(n.text,x,y);
+    }
   }
   function draw(ctx, scene, w, h, state = null) {
     if (!validDiagram(scene)) return;
@@ -171,7 +178,10 @@
     }
     const layout=fancyLabels(scene,w,h,state,coord);
     if (layout) {
-      for (const l of layout) out.push(mathSvg(l.label.text,l.box,l.label.color,l.number));
+      for (const l of layout) {
+        const label=mathSvg(l.label.text,l.box,l.label.color,l.number,l.label.x>.5);
+        out.push(state && l.label.color === "#a34819" ? `<g class="diagram-label-active">${label}</g>` : label);
+      }
       if (layout.some(l=>l.number)) {
         const lines=plot.legendLines(layout,w), extra=lines.length*16+12;
         out[0]=out[0].replace(`viewBox="0 0 ${w} ${h}"`,`viewBox="0 0 ${w} ${h+extra}"`);

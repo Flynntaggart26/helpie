@@ -2976,7 +2976,14 @@ body.paper-mode > :not(.paper-toolbar):not(.paper-sheet):not(.paper-status) { di
 .paper-diagram figcaption { padding: 8px 12px; color: #40576b; font: 14px/1.4 "Segoe UI", sans-serif; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: no-preference) {
   .paper-diagram svg .diagram-guide-in {
-    animation: diagram-guide-in .45s ease-out;
+    animation: diagram-guide-in .16s ease-out;
+  }
+  .paper-diagram svg .diagram-label-active {
+    animation: diagram-label-active .16s ease-out;
+  }
+  @keyframes diagram-label-active {
+    from { opacity: .65; }
+    to { opacity: 1; }
   }
   @keyframes diagram-guide-in {
     from { stroke-dashoffset: 24; opacity: .2; }
@@ -2984,7 +2991,7 @@ body.paper-mode > :not(.paper-toolbar):not(.paper-sheet):not(.paper-status) { di
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .paper-diagram svg :is(line, polyline)[stroke-dasharray="5 4"] { animation: none; }
+  .paper-diagram svg :is(.diagram-guide-in, .diagram-label-active) { animation: none; }
 }
 .paper-scene { margin: 16px 0; border: 1px solid #b6c4cc; border-radius: 10px; overflow: hidden; background: #f9faf4; }
 .paper-scene canvas { display: block; width: 100%; height: clamp(240px, 48vh, 480px); touch-action: none; cursor: grab; background: radial-gradient(ellipse at 50% 42%, #eaf4f4, #dbe8ea); }
