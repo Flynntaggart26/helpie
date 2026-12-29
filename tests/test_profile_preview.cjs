@@ -79,7 +79,9 @@ async function test_settings_integration() {
   const writes = [];
   const context = vm.createContext({
     $:get, state, learningPreview:preview, voiceSelectionPending:Promise.resolve(),
-    fillSelect() {}, applyTheme() {}, updateVoiceOutputStatus() {}, renderPlugins() {},
+    fillSelect(element, options, selected) { element.value = String(selected ?? ''); },
+    applyTheme() {}, updateVoiceOutputStatus() {}, renderPlugins() {},
+    resetOllamaModels() {}, refreshOllamaStatus() {},
     providerChip:() => ({on:false, label:'commands only'}), nextSuggestion:{clear() {}},
     toast() {}, setTimeout() {},
     api:async (path, options) => {
@@ -89,7 +91,8 @@ async function test_settings_integration() {
       return {settings:patch};
     }
   });
-  vm.runInContext(extract('function applySettings()', 'function providerChip(') +
+  vm.runInContext(extract('function renderMicrophones(', 'async function loadMicrophones()') +
+    extract('function applySettings()', 'let ollamaStatusTimer') +
     extract('async function saveSettings()', 'let screenRegionImage'), context);
   context.applySettings();
   f.click('paper','lined');
