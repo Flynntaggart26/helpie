@@ -130,6 +130,12 @@ def get_card(card_id: str) -> dict | None:
         return entry[1]
 
 
+def get_live_card(card_id: str) -> dict | None:
+    """Return a usable snapshot, excluding cards retired by note changes."""
+    card = get_card(card_id)
+    return card if card and not card.get("retired") else None
+
+
 def discard_card(card_id: str) -> None:
     with _card_lock:
         _cards.pop(card_id, None)

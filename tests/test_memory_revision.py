@@ -15,6 +15,47 @@ import visual_notes
 
 
 class MemoryRevision(unittest.TestCase):
+    def test_retired_card_stops_lesson_and_rejects_controls_and_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            with patch.object(history, "PATH", path / "history.json"), \
+                    patch.object(history.config, "DATA_DIR", path), \
+                    patch.object(visual_notes, "NOTES_FILE", path / "notes.json"), \
+                    patch.object(visual_notes, "_cards", {}):
+                app = server.App.__new__(server.App)
+                app.history = history.History()
+                app._recall_lock = threading.RLock()
+                app._paper_lock = threading.Lock()
+                app._speech_schedule_lock = threading.RLock()
+                app._ensure_speech_sync = Mock()
+                app._paper_answers, app._response_cards = {}, {}
+                app.bus = Mock()
+                note = visual_notes.save_note("", "Lesson", [], body="Old")
+                card = visual_notes.create_card("Lesson", "Old", note_id=note["id"],
+                                                thread=app.history.new_chat()["id"])
+                session = server.lesson_session.LessonSession(2, Mock(return_value=True), Mock())
+                session.card_id = card["id"]
+                session.lesson = {"expression": "x+1=2", "steps": [{"equation": "x=1", "why": "Subtract 1."}]}
+                app._active_lesson = session
+                session.command("play", 0)
+                app.delete_visual_note(note["id"])
+                self.assertIsNone(app._active_lesson)
+                self.assertEqual(session.snapshot()["mode"], "stop")
+                handler = server.Handler.__new__(server.Handler)
+                handler.app = app
+                handler._trusted_local_request = handler._authorized_api = Mock(return_value=True)
+                handler._json = Mock()
+                handler.path = "/api/note-cards/" + card["id"] + "/progress"
+                handler.do_GET()
+                self.assertEqual(handler._json.call_args.args[1], 404)
+                # Even a stale session reference cannot serve an explanation.
+                app._active_lesson = session
+                handler.path = "/api/lesson/control"
+                handler._body = Mock(return_value={"card_id": card["id"], "command": "explain",
+                                                   "epoch": session.snapshot()["epoch"]})
+                handler.do_POST()
+                self.assertEqual(handler._json.call_args.args[1], 404)
+
     def test_reopened_card_is_retired_when_saved_note_changes(self):
         for mutation in ("edit", "delete"):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as tmp:

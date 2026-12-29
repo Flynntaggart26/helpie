@@ -1050,13 +1050,14 @@ class App:
         self._ensure_speech_sync()
         with self._speech_schedule_lock:
             session = getattr(self, "_active_lesson", None)
-            return session.snapshot() if session and session.card_id == card_id else None
+            return (session.snapshot() if session and session.card_id == card_id
+                    and visual_notes.get_live_card(card_id) else None)
 
     def lesson_control(self, card_id, command, epoch):
         self._ensure_speech_sync()
         with self._speech_schedule_lock:
             session = getattr(self, "_active_lesson", None)
-            if not session or session.card_id != card_id or not visual_notes.get_card(card_id):
+            if not session or session.card_id != card_id or not visual_notes.get_live_card(card_id):
                 raise KeyError("Active lesson not found.")
             if command == "explain":
                 state = session.command("pause", epoch)
@@ -1093,7 +1094,7 @@ class App:
             session = getattr(self, "_active_lesson", None)
             if (not session or not session.card_id
                     or getattr(session, "thread", None) != self.history.current
-                    or not visual_notes.get_card(session.card_id)):
+                    or not visual_notes.get_live_card(session.card_id)):
                 return None
             state = session.snapshot()
             if state["mode"] == "stop":
@@ -1155,7 +1156,7 @@ class App:
             session = getattr(self, "_active_lesson", None)
             if (not session or not session.card_id
                     or getattr(session, "thread", None) != self.history.current
-                    or not visual_notes.get_card(session.card_id)):
+                    or not visual_notes.get_live_card(session.card_id)):
                 return None
             state = session.snapshot()
             try:
@@ -1667,7 +1668,11 @@ class App:
         if links:
             with self._paper_lock:
                 responses.update(response_id for response_id, notes in links.items() if note_id in notes)
-        invalidated = visual_notes.invalidate_note_cards(note_id, responses)
+        with getattr(self, "_speech_schedule_lock", nullcontext()):
+            invalidated = visual_notes.invalidate_note_cards(note_id, responses)
+            session = getattr(self, "_active_lesson", None)
+            if session and any(item["card_id"] == session.card_id for item in invalidated):
+                self._close_active_lesson()
         for item in invalidated:
             card = visual_notes.get_card(item["card_id"])
             response_id = card.get("response_id") if card else None
@@ -2645,7 +2650,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/note-cards/") and path.endswith("/progress"):
                 card_id = path.split("/")[-2]
-                if not visual_notes.get_card(card_id):
+                if not visual_notes.get_live_card(card_id):
                     self._json({"error": "Paper card not found."}, 404)
                     return
                 self._json({"progress": app.card_speech_progress(card_id),
