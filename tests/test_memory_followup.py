@@ -61,3 +61,25 @@ class MemoryFollowup(unittest.TestCase):
                  "text": "\n".join(f"Step {i}: item {i}" for i in range(1, 6))}]
         result = lesson_recall.followup(rows, "a", "Explain that again")
         self.assertEqual(result[0]["text"], "Step 3: item 3\nStep 4: item 4\nStep 5: item 5")
+
+    def test_multiline_step_keeps_explanation(self):
+        rows = [{"thread": "a", "id": "one", "title": "Algebra",
+                 "text": "Step 1: Subtract\nRemove the constant.\n"
+                         "Step 2: Divide\nDivide both sides by 2.\n"
+                         "This isolates x.\nStep 3: Check\nSubstitute x."}]
+        result = lesson_recall.followup(rows, "a", "Explain the second step")
+        self.assertEqual(result[0]["text"], "Step 2: Divide\nDivide both sides by 2.\nThis isolates x.")
+
+    def test_multiline_generic_drops_whole_old_steps(self):
+        rows = [{"thread": "a", "id": "one", "title": "Algebra",
+                 "text": "\n".join(f"Step {i}: item {i}\nExplanation {i}." for i in range(1, 6))}]
+        result = lesson_recall.followup(rows, "a", "Explain that again")
+        self.assertEqual(result[0]["text"],
+                         "\n".join(f"Step {i}: item {i}\nExplanation {i}." for i in range(3, 6)))
+
+    def test_multiline_step_excludes_summary(self):
+        rows = [{"thread": "a", "id": "one", "title": "Algebra",
+                 "text": "x + 2 = 4 — Start.\nUse the equation.\n"
+                         "x = 2 — Subtract.\nSubtract two.\nAnswer: x = 2\nCheck: 2 + 2 = 4"}]
+        result = lesson_recall.followup(rows, "a", "Explain the second step")
+        self.assertEqual(result[0]["text"], "x = 2 — Subtract.\nSubtract two.")

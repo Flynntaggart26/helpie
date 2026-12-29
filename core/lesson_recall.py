@@ -97,30 +97,49 @@ def select(data: list[dict], text: str) -> list[dict]:
     if number is None:
         result = []
         for row in selected[:3]:
-            lines = row["text"].splitlines()
-            step_indices = [i for i, line in enumerate(lines) if _is_step(line)]
-            if len(step_indices) > 3:
-                omitted = set(step_indices[:-3])
-                lines = [line for i, line in enumerate(lines) if i not in omitted]
-            result.append({**row, "text": "\n".join(lines)})
+            prefix, groups, suffix = _step_groups(row["text"])
+            if len(groups) > 3:
+                groups = groups[-3:]
+            lines = prefix + [line for _, group in groups for line in group] + suffix
+            result.append({**row, "text": "\n".join(lines).strip()})
         return result
     if not selected:
         return []
     # Context is newest first. A bare step request refers to the latest lesson.
     row = selected[0]
-    lines = [line.strip() for line in row["text"].splitlines() if line.strip()]
-    marked = {}
-    for line in lines:
-        match = re.match(r"(?:step|ad[ıi]m)\s*([1-9]\d*)\s*[:.)-]\s*|([1-9]\d*)[.)]\s+", line, re.I)
-        if match:
-            marked[int(match.group(1) or match.group(2))] = line
-    if marked:
-        step = marked.get(number)
-    else:
-        # Math lessons store one equation and its explanation on each line.
-        steps = [line for line in lines if _is_step(line)]
-        step = steps[number - 1] if number <= len(steps) else None
+    _, groups, _ = _step_groups(row["text"])
+    step = next(("\n".join(group).strip() for ident, group in groups if ident == number), None)
     return [{**row, "text": step}] if step else []
+
+
+_STEP_HEADING = re.compile(
+    r"(?:step|ad[ıi]m)\s*([1-9]\d*)\s*[:.)-]\s*|([1-9]\d*)[.)]\s+", re.I)
+
+
+def _step_groups(text: str) -> tuple[list[str], list[tuple[int, list[str]]], list[str]]:
+    """Keep continuation lines attached to their step heading."""
+    lines = text.splitlines()
+    explicit = any(_STEP_HEADING.match(line.strip()) for line in lines)
+    prefix, groups, suffix = [], [], []
+    in_summary = False
+    for line in lines:
+        stripped = line.strip()
+        heading = _STEP_HEADING.match(stripped)
+        starts_step = bool(heading) if explicit else _is_step(stripped)
+        if starts_step:
+            ident = int(heading.group(1) or heading.group(2)) if explicit else len(groups) + 1
+            groups.append((ident, [line]))
+            in_summary = False
+        elif groups and stripped.startswith(("Answer:", "Check:", "Area =")):
+            in_summary = True
+            suffix.append(line)
+        elif in_summary:
+            suffix.append(line)
+        elif groups:
+            groups[-1][1].append(line)
+        else:
+            prefix.append(line)
+    return prefix, groups, suffix
 
 
 def _is_step(line: str) -> bool:
