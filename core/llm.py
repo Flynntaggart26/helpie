@@ -3,15 +3,93 @@ from __future__ import annotations
 
 import json
 import contextvars
+import http.client
+import os
+import re
+import subprocess
 import threading
+import time
 from collections import OrderedDict
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Optional
 
 import requests
 
 _lesson_data = contextvars.ContextVar("helpie_lesson_data", default="")
 _thread_history = contextvars.ContextVar("helpie_thread_history", default=None)
+
+_ollama_lock = threading.Lock()
+_ollama_process = None
+_OLLAMA_START_TIMEOUT = 10.0
+
+
+def _ollama_ready() -> bool:
+    """Check the local Ollama service without proxies or redirects."""
+    connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=0.5)
+    try:
+        connection.request("GET", "/api/version")
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        data = json.loads(response.read(4097))
+        return isinstance(data, dict) and isinstance(data.get("version"), str) and bool(data["version"])
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def _ollama_executable() -> Path | None:
+    """Only consider Ollama's standard Windows installation locations."""
+    if os.name != "nt":
+        return None
+    candidates = (("LOCALAPPDATA", ("Programs", "Ollama", "ollama.exe")),
+                  ("ProgramFiles", ("Ollama", "ollama.exe")))
+    for variable, parts in candidates:
+        root = os.environ.get(variable)
+        if root and Path(root).is_absolute():
+            candidate = Path(root).joinpath(*parts)
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def ensure_local(url: str, enabled: bool) -> str:
+    """Start the installed local service only with explicit permission."""
+    global _ollama_process
+    if enabled is not True:
+        return "disabled"
+    if not isinstance(url, str) or not re.fullmatch(
+            r"http://(?:127\.0\.0\.1|localhost):11434/?", url, re.IGNORECASE):
+        return "remote"
+    with _ollama_lock:
+        if _ollama_ready():
+            return "ready"
+        if _ollama_process is not None and _ollama_process.poll() is not None:
+            _ollama_process = None
+        if _ollama_process is None:
+            executable = _ollama_executable()
+            if executable is None:
+                return "not_installed"
+            try:
+                env = dict(os.environ, OLLAMA_HOST="127.0.0.1:11434")
+                _ollama_process = subprocess.Popen(
+                    [str(executable), "serve"], shell=False, env=env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except OSError:
+                return "retry"
+        deadline = time.monotonic() + _OLLAMA_START_TIMEOUT
+        while time.monotonic() < deadline:
+            if _ollama_ready():
+                return "ready"
+            if _ollama_process.poll() is not None:
+                _ollama_process = None
+                return "retry"
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        return "retry"
 
 
 class VisionRequestError(Exception):

@@ -32,6 +32,7 @@ import desktop_plan
 import desktop_inspection
 import file_review
 import history
+import llm
 import memory
 import math_teaching
 import teaching_profile
@@ -657,6 +658,9 @@ class App:
         self._speech_error = ""
         self._speech_error_until = 0.0
         self._closing = False
+        self._ollama_status_lock = threading.Lock()
+        self._ollama_generation = 0
+        self._ollama_status = "disabled"
         self._speaking = False
         self._cloud_voice_active = False
         self._screen_frame_transfer = {"active": False, "remote": False}
@@ -720,6 +724,40 @@ class App:
         self.plugins.load_all()
 
         self._start_wake_word()
+        self.request_ollama_start()
+
+    def request_ollama_start(self) -> str:
+        """Schedule an opted-in local startup without blocking the UI server."""
+        with self._ollama_status_lock:
+            if self.cfg.get("provider") != "ollama" or self.cfg.get("ollama_auto_start") is not True:
+                self._ollama_generation += 1
+                self._ollama_status = "disabled"
+                return self._ollama_status
+            if self._ollama_status == "starting":
+                return self._ollama_status
+            self._ollama_generation += 1
+            generation = self._ollama_generation
+            url = self.cfg.get("ollama_url", "")
+            self._ollama_status = "starting"
+
+        def start():
+            with self._ollama_status_lock:
+                if generation != self._ollama_generation or self._closing:
+                    return
+            try:
+                status = llm.ensure_local(url, True)
+            except Exception:
+                status = "retry"
+            with self._ollama_status_lock:
+                if generation == self._ollama_generation:
+                    self._ollama_status = status
+
+        threading.Thread(target=start, daemon=True, name="ollama-startup").start()
+        return "starting"
+
+    def ollama_status(self) -> str:
+        with self._ollama_status_lock:
+            return self._ollama_status
 
     def pointer_position(self) -> Optional[dict]:
         """Return the current cursor position, sampled locally for the overlay."""
@@ -1992,7 +2030,7 @@ class App:
                    "wake_word", "wake_word_access_key",
                    "auto_listen", "continuous", "auto_turns",
                    "city", "check_updates", "background_apps",
-                   "theme", "ollama_url", "ollama_model", "openai_url", "openai_key", "openai_model"}
+                   "theme", "ollama_url", "ollama_model", "ollama_auto_start", "openai_url", "openai_key", "openai_model"}
         for key, value in (patch or {}).items():
             if key in allowed:
                 if key == "teaching_v1":
@@ -2009,7 +2047,7 @@ class App:
                 if key == "groq_speech_key" and (not isinstance(value, str) or len(value) > 512):
                     continue
                 if key in {"screen_context_consent", "companion_live_view_consent", "lesson_memory_consent", "suggest_next",
-                           "cloud_speech_consent", "groq_speech_consent", "cloud_tts_consent"}:
+                           "cloud_speech_consent", "groq_speech_consent", "cloud_tts_consent", "ollama_auto_start"}:
                     if not isinstance(value, bool):
                         continue
                 if key == "screen_capture_target" and value not in (
@@ -2098,6 +2136,14 @@ class App:
             self._stop_wake_word()
             self._start_wake_word()
         self.brain.refresh(self.cfg)
+        if any(previous_cfg.get(key) != self.cfg.get(key)
+               for key in ("provider", "ollama_url", "ollama_auto_start")):
+            with self._ollama_status_lock:
+                self._ollama_generation += 1
+                self._ollama_status = "disabled"
+            self.request_ollama_start()
+        if previous_cfg.get("ollama_auto_start") != self.cfg.get("ollama_auto_start"):
+            audit.log("Changed Ollama automatic startup permission", source="settings")
         self._ensure_speech_sync()
         with self._speech_schedule_lock:
             cloud_consent = bool(self.cfg.get("cloud_tts_consent", False))
@@ -2286,6 +2332,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/"):
             if path != "/api/health" and not self._authorized_api():
+                return
+            if path == "/api/ollama/status":
+                self._json({"status": app.ollama_status()})
                 return
             if path == "/api/recycle/history":
                 audit.log("Viewed Recycle Bin activity", source="files")
@@ -2654,6 +2703,13 @@ class Handler(BaseHTTPRequestHandler):
                     "target": "", "captured_at_ms": "",
                 }
             self._json({"ok": ok})
+            return
+        if path == "/api/ollama/retry":
+            if app.cfg.get("provider") != "ollama" or app.cfg.get("ollama_auto_start") is not True:
+                self._json({"error": "Automatic Ollama startup is disabled."}, 403)
+                return
+            audit.log("Retried local Ollama startup", source="settings")
+            self._json({"status": app.request_ollama_start()})
             return
         if path == "/api/settings":
             try:

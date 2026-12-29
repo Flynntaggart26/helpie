@@ -768,7 +768,7 @@
               <section class="settings-page" data-page="provider-ollama">
                 <p class="page-lead"><span class="badge">local</span> 
                   Run models on your own machine. Install Ollama from
-                  <a href="#" id="get-ollama">ollama.com</a> and keep it running — no API key needed.
+                  <a href="#" id="get-ollama">ollama.com</a>. No API key is needed.
                 </p>
 
                 <div class="form-block">
@@ -781,6 +781,15 @@
                   <label class="page-label" for="set-ollama-model">Default model</label>
                   <input id="set-ollama-model" class="wide" type="text" placeholder="llama3.2" />
                   <p class="page-help">For screen reading, choose a vision model such as gemma4. The default llama3.2 model is text-only.</p>
+                </div>
+                <div class="split-row">
+                  <div class="split-text"><label class="split-label" for="set-ollama-auto-start">Start Ollama automatically</label>
+                    <span class="split-desc">Allow Helpie to start the installed Ollama service on this PC when Ollama is selected.</span></div>
+                  <div class="split-control"><label class="switch"><input type="checkbox" id="set-ollama-auto-start" /><span class="track"></span></label></div>
+                </div>
+                <div class="form-block">
+                  <p id="ollama-start-status" class="page-help" role="status"></p>
+                  <button id="ollama-start-retry" type="button" hidden>Retry</button>
                 </div>
               </section>
 

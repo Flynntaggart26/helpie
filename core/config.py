@@ -81,6 +81,7 @@ DEFAULTS = {
     "theme": "dark",
     "ollama_url": "http://localhost:11434",
     "ollama_model": "llama3.2",
+    "ollama_auto_start": False,
     "openai_url": "",
     "openai_key": "",
     "openai_model": "",
@@ -111,6 +112,7 @@ def load() -> dict:
             raw = {}
 
     cfg["teaching_v1"] = normalize_teaching(cfg.get("teaching_v1"))
+    cfg["ollama_auto_start"] = cfg.get("ollama_auto_start") is True
     legacy_plaintext = []
     for field in ("api_key", "openai_key", "wake_word_access_key", "groq_speech_key"):
         encrypted = str(raw.get(f"{field}_enc") or "")

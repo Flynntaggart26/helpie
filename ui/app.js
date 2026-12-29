@@ -1616,6 +1616,8 @@ function applySettings() {
   // Ollama settings
   $("set-ollama-url").value = s.ollama_url || "http://localhost:11434";
   $("set-ollama-model").value = s.ollama_model || "llama3.2";
+  $("set-ollama-auto-start").checked = s.ollama_auto_start === true;
+  refreshOllamaStatus();
 
   // OpenAI-compatible settings
   $("set-openai-url").value = s.openai_url || "";
@@ -1629,6 +1631,36 @@ function applySettings() {
 
   // Plugins
   renderPlugins();
+}
+
+let ollamaStatusTimer = null;
+let ollamaStatusRequest = 0;
+async function refreshOllamaStatus() {
+  const request = ++ollamaStatusRequest;
+  clearTimeout(ollamaStatusTimer);
+  const status = $("ollama-start-status");
+  const retry = $("ollama-start-retry");
+  retry.hidden = true;
+  if (state.settings?.provider !== "ollama" || state.settings?.ollama_auto_start !== true) {
+    status.textContent = "Save with Ollama selected and automatic startup enabled to use this option.";
+    return;
+  }
+  try {
+    const data = await api("/api/ollama/status");
+    if (request !== ollamaStatusRequest) return;
+    const messages = {
+      starting: "Starting Ollama…", ready: "Ollama is ready.",
+      retry: "Ollama could not start or become ready. Check the installation and retry.",
+      not_installed: "Ollama was not found in its standard installation folders.",
+      remote: "Automatic startup requires http://localhost:11434 or http://127.0.0.1:11434.",
+      disabled: "Automatic startup is disabled.",
+    };
+    status.textContent = messages[data.status] || "Could not check Ollama startup.";
+    retry.hidden = !["retry", "not_installed"].includes(data.status);
+    if (data.status === "starting") ollamaStatusTimer = setTimeout(refreshOllamaStatus, 500);
+  } catch {
+    if (request === ollamaStatusRequest) status.textContent = "Could not check Ollama startup.";
+  }
 }
 
 function providerChip(s) {
@@ -1756,6 +1788,7 @@ async function saveSettings() {
     api_key: $("set-key").value.trim() || undefined,
     ollama_url: $("set-ollama-url").value.trim() || "http://localhost:11434",
     ollama_model: $("set-ollama-model").value.trim() || "llama3.2",
+    ollama_auto_start: $("set-ollama-auto-start").checked,
     openai_url: $("set-openai-url").value.trim() || undefined,
     openai_key: $("set-openai-key").value.trim() || undefined,
     openai_model: $("set-openai-model").value.trim() || undefined,
@@ -2688,6 +2721,14 @@ function bind() {
   $("get-ollama").addEventListener("click", (event) => {
     event.preventDefault();
     window.open("https://ollama.com/download", "_blank");
+  });
+  $("ollama-start-retry").addEventListener("click", async () => {
+    try {
+      await api("/api/ollama/retry", { method: "POST", body: "{}" });
+      await refreshOllamaStatus();
+    } catch {
+      toast("Could not retry Ollama startup.");
+    }
   });
 
   $("save-settings").addEventListener("click", saveSettings);
