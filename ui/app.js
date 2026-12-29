@@ -3430,6 +3430,40 @@ let overlayAnnotationRevision = -1;
 let overlayAnnotationTimer = null;
 let overlayAnnotationTurn = -1;
 
+function overlayMode(state, reduced) {
+  if (state === "thinking") return reduced ? "static" : "dots";
+  if (state === "speaking") return reduced ? "static" : "orb";
+  return "cursor";
+}
+
+function clearOverlayMotion() {
+  const marker = document.querySelector(".overlay-marker");
+  if (!marker) return;
+  clearTimeout(marker._clickTimer);
+  marker._clickTimer = null;
+  marker.classList.remove("is-clicking");
+  announceOverlay("");
+}
+
+function announceOverlay(text) {
+  const live = document.querySelector(".overlay-announcement");
+  if (live && live.textContent !== text) live.textContent = text;
+}
+
+let overlayMotionRequest = 0;
+async function syncOverlayMotionPreference() {
+  const request = ++overlayMotionRequest;
+  try {
+    const data = await api("/api/init");
+    if (request === overlayMotionRequest) {
+      document.documentElement.classList.toggle("helpie-reduced-motion",
+        data.settings?.teaching_v1?.motion === "reduced");
+    }
+  } catch (_) {
+    // System motion preferences still apply if settings are unavailable.
+  }
+}
+
 function clearOverlayAnnotations() {
   if (overlayAnnotationTimer) clearTimeout(overlayAnnotationTimer);
   overlayAnnotationTimer = null;
@@ -3448,6 +3482,7 @@ function showOverlayCaption(text, limit = 280) {
   if (!caption) return;
   caption.textContent = typeof text === "string" ? text.slice(0, limit) : "";
   caption.hidden = !caption.textContent;
+  if (caption.textContent) announceOverlay(caption.textContent);
 }
 
 function updateOverlayAnnotations(payload, monitor) {
@@ -3501,6 +3536,7 @@ function updateOverlayAnnotations(payload, monitor) {
         ? `: ${item.label || item.text || item.expression}` : ""}`).join("; ")}`;
   }
 
+  if (announcement && !payload.segment) announceOverlay(announcement.textContent);
   const valid = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("class", replacing ? "overlay-annotations" : "overlay-annotations entering");
@@ -3843,7 +3879,9 @@ function updateOverlayAnnotations(payload, monitor) {
 
 function startOverlay() {
   window.helpieOverlayActive = true;
+  syncOverlayMotionPreference();
   window.helpieClearAnnotations = () => {
+    clearOverlayMotion();
     clearOverlayAnnotations();
     api("/api/overlay/annotations/clear", { method: "POST" }).catch(() => {});
   };
@@ -3861,7 +3899,7 @@ function startOverlay() {
       </span>
       <span class="overlay-speaking-orb" aria-hidden="true"><i></i></span>
       <span class="overlay-click-ripple" aria-hidden="true"></span>
-      <span class="overlay-tag" role="status" aria-live="polite">Helpie</span>
+      <span class="overlay-tag" aria-hidden="true">Helpie</span>
     </div>
     <div class="overlay-cloud" style="left: 68%; top: 28%;">
       <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
@@ -3869,14 +3907,15 @@ function startOverlay() {
       </svg>
       <span class="overlay-cloud-tag">Cloud</span>
     </div>
-    <div class="overlay-capture-indicator" id="overlay-capture-indicator" data-capture-state="off" role="status" aria-live="polite">
+    <div class="overlay-capture-indicator" id="overlay-capture-indicator" data-capture-state="off">
       Screen access off
     </div>
     <svg class="overlay-scribble" aria-hidden="true" preserveAspectRatio="none"><polyline /></svg>
-    <div class="overlay-scribble-status" role="status" aria-live="polite" hidden></div>
-    <div class="overlay-speech-error" role="status" aria-live="polite" hidden></div>
-    <div class="overlay-description" role="status" aria-live="polite"></div>
-    <div class="overlay-caption" role="status" aria-live="polite" hidden></div>
+    <div class="overlay-scribble-status" hidden></div>
+    <div class="overlay-speech-error" hidden></div>
+    <div class="overlay-description" aria-hidden="true"></div>
+    <div class="overlay-caption" aria-hidden="true" hidden></div>
+    <div class="overlay-announcement" role="status" aria-live="polite" aria-atomic="true"></div>
     <div class="voice-banner" aria-hidden="true">
       <span class="voice-banner-logo">H</span>
       <span class="voice-banner-copy"><strong>Helpie</strong><span>Listening to you</span></span>
@@ -3896,6 +3935,7 @@ function startOverlay() {
   // Sync visual state with the backend.
   window.helpieResumeOverlay = () => {
     window.helpieOverlayActive = true;
+    syncOverlayMotionPreference();
     pollOverlayState();
   };
   pollOverlayState();
@@ -3921,7 +3961,10 @@ function updateOverlayScribble(root, stroke, monitor) {
   const label = stroke?.status === "drawing" ? "Tracing selection · hold Ctrl+Alt+Space"
     : stroke?.status === "selected" ? "Area selected · ask about this area"
     : "Selection unclear · trace one closed loop";
-  if (status.textContent !== label) status.textContent = label;
+  if (status.textContent !== label) {
+    status.textContent = label;
+    if (visible && monitor.primary) announceOverlay(label);
+  }
 }
 
 function setOverlayState(state, cloudVoiceActive, screenTransfer) {
@@ -3929,6 +3972,7 @@ function setOverlayState(state, cloudVoiceActive, screenTransfer) {
   if (!root) return;
   root.className = root.className.replace(/overlay-state-\S+/g, "").trim();
   root.classList.add(`overlay-state-${state}`);
+  root.dataset.overlayMode = currentOverlayMode(state);
   const remoteFrame = !!screenTransfer?.active && !!screenTransfer?.remote;
   if (cloudVoiceActive || remoteFrame) {
     root.classList.add("overlay-state-cloud-active");
@@ -3960,7 +4004,16 @@ function setOverlayState(state, cloudVoiceActive, screenTransfer) {
   }
 }
 
-function setCaptureIndicator(session, enabled, screenTransfer) {
+function overlayReducedMotion() {
+  return document.documentElement.classList.contains("helpie-reduced-motion")
+    || !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
+
+function currentOverlayMode(state) {
+  return overlayMode(state, overlayReducedMotion());
+}
+
+function setCaptureIndicator(session, enabled, screenTransfer, primary) {
   const indicator = document.getElementById("overlay-capture-indicator");
   if (!indicator) return;
   let captureState = "off";
@@ -3983,8 +4036,11 @@ function setCaptureIndicator(session, enabled, screenTransfer) {
     captureState = "error";
     label = "Screen capture unavailable";
   }
-  indicator.dataset.captureState = captureState;
-  indicator.textContent = label;
+  if (indicator.textContent.trim() !== label) {
+    indicator.dataset.captureState = captureState;
+    indicator.textContent = label;
+    if (primary) announceOverlay(label);
+  }
 }
 
 function updateSpeechMeter(root, state, level) {
@@ -4025,20 +4081,27 @@ async function pollOverlayState() {
         if (speechError) {
           const message = typeof data.speech_error === "string" ? data.speech_error : "";
           speechError.hidden = !monitor.primary || !message;
-          if (speechError.textContent !== message) speechError.textContent = message;
+          if (speechError.textContent !== message) {
+            speechError.textContent = message;
+            if (monitor.primary && message) announceOverlay(message);
+          }
         }
         updateSpeechMeter(overlayRoot, state, data.speech_level);
+        if (overlayRoot) overlayRoot.dataset.overlayMode = currentOverlayMode(state);
         const cloudActive = !!data.cloud_voice_active;
         const transfer = data.screen_frame_transfer || { active: false, remote: false };
         const remoteCloudActive = cloudActive || (transfer.active && transfer.remote);
         const remoteFrame = !!transfer.active && !!transfer.remote;
         if (state !== lastState || remoteCloudActive !== lastCloudActive || remoteFrame !== lastRemoteFrame) {
           setOverlayState(state, cloudActive, transfer);
+          if (monitor.primary && state !== lastState && ["thinking", "speaking"].includes(state)) {
+            announceOverlay(state === "thinking" ? "Thinking" : "Speaking");
+          }
           lastState = state;
           lastCloudActive = remoteCloudActive;
           lastRemoteFrame = remoteFrame;
         }
-        setCaptureIndicator(data.capture_session, !!data.screen_access_enabled, transfer);
+        setCaptureIndicator(data.capture_session, !!data.screen_access_enabled, transfer, monitor.primary);
         updateOverlayAnnotations(data.visual_annotations, monitor);
         const fallback = monitor.primary && (state === "thinking" || state === "speaking");
         const point = data.pointer_echo || (fallback ? {
@@ -4074,7 +4137,7 @@ async function pollOverlayState() {
               lastClickId = Number.isFinite(clickId) ? clickId : 0;
             } else if (Number.isFinite(clickId) && clickId > lastClickId) {
               lastClickId = clickId;
-              if (state !== "thinking" && state !== "speaking") {
+              if (state !== "thinking" && state !== "speaking" && !overlayReducedMotion()) {
                 marker.classList.remove("is-clicking");
                 void marker.offsetWidth;
                 marker.classList.add("is-clicking");
@@ -4095,6 +4158,8 @@ async function pollOverlayState() {
 }
 
 async function stopOverlay() {
+  window.helpieOverlayActive = false;
+  clearOverlayMotion();
   streamView.reset();
   clearOverlayAnnotations();
   try {

@@ -2197,6 +2197,14 @@ body.voice-close-mode > :not(.voice-close-button):not(.guide-next):not(.desk-tab
   pointer-events: none;
 }
 .overlay-caption[hidden] { display: none; }
+.overlay-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 @media (prefers-contrast: more) {
   .overlay-tag, .overlay-capture-indicator, .voice-banner {
     color: #fff;
@@ -2351,6 +2359,14 @@ body.voice-close-mode > :not(.voice-close-button):not(.guide-next):not(.desk-tab
 }
 @media (prefers-reduced-motion: reduce) {
   .overlay-state-speaking[data-speech-meter="true"] .overlay-speaking-orb i { transform: none; transition: none; }
+}
+.overlay-root[data-overlay-mode="static"] .overlay-thinking-dots,
+.overlay-root[data-overlay-mode="static"] .overlay-thinking-dots i,
+.overlay-root[data-overlay-mode="static"] .overlay-speaking-orb,
+.overlay-root[data-overlay-mode="static"] .overlay-speaking-orb i {
+  animation: none;
+  transition: none;
+  transform: none;
 }
 .overlay-state-speaking .overlay-hint {
   background: rgba(8, 126, 231, 0.88);
