@@ -69,6 +69,14 @@ class Plan:
     preview: str
 
 
+def check_step(expected: tuple, actual: tuple, cancelled: bool) -> str:
+    """Allow dispatch only for the same complete, freshly read identity."""
+    if (cancelled or not isinstance(expected, tuple) or not expected
+            or not isinstance(actual, tuple) or not actual or expected != actual):
+        return "stop"
+    return "next"
+
+
 def can_start(count: int, approved: bool, supported: bool) -> bool:
     """Only an explicitly approved, supported plan of bounded length may start."""
     return type(count) is int and 1 <= count <= 8 and approved is True and supported is True

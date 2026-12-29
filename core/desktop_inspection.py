@@ -240,6 +240,8 @@ class DesktopPlanAdapter:
                 raise ValueError("Application launch failed.")
             return True
         if step.name == "verify_window":
+            if self._window(step.argument("name")) != snapshot or stop.is_set():
+                raise ValueError("Window changed or task stopped.")
             return True
         if step.name == "draft_text":
             window, identity = snapshot
@@ -249,7 +251,7 @@ class DesktopPlanAdapter:
                             and _foreground_window() == window[0])
                 except Exception:
                     return False
-            if not valid_window():
+            if not valid_window() or stop.is_set():
                 raise ValueError("Window changed.")
             return perform_control(window[0], identity, step.argument("text"), valid_window, stop)
         raise ValueError("Unsupported desktop step.")

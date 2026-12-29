@@ -5,12 +5,25 @@ import secrets
 import threading
 import time
 
-from desktop_plan import can_start
+from desktop_plan import can_start, check_step
 
 VERIFY_SECONDS = 5.0
 HANDOFF_SECONDS = 12.0
 POLL_SECONDS = 0.05
 ESCAPE_POLL_SECONDS = 0.02
+
+
+class _DeadlineStop:
+    """Keep the handoff deadline effective inside a slow automation provider."""
+    def __init__(self, stop, deadline):
+        self._stop = stop
+        self._deadline = deadline
+
+    def is_set(self):
+        return self._stop.is_set() or time.monotonic() >= self._deadline
+
+    def set(self):
+        self._stop.set()
 
 
 def decision(same: bool, stopped: bool, verified: bool) -> str:
@@ -163,11 +176,12 @@ class DesktopTaskRunner:
                     self._status.update(index=index, name=step.name, app=self._app(step),
                                         message="Checking target.")
                 self._audit_step(task_id, index, "started")
+                handoff_deadline = None
                 if step.name == "draft_text" and hasattr(self._adapter, "draft_ready"):
-                    deadline = time.monotonic() + HANDOFF_SECONDS
+                    handoff_deadline = time.monotonic() + HANDOFF_SECONDS
                     while not self._check_escape(task_id, stop):
                         ready = self._adapter.draft_ready(step, previous)
-                        remaining = deadline - time.monotonic()
+                        remaining = handoff_deadline - time.monotonic()
                         if remaining <= 0:
                             self._audit_step(task_id, index, "paused")
                             self._finish(task_id, "paused", "Focus timed out. No draft was inserted.")
@@ -187,12 +201,22 @@ class DesktopTaskRunner:
                 # Read twice immediately before dispatch to detect changed targets.
                 snapshot = self._adapter.read(step, previous)
                 current = self._adapter.read(step, previous)
-                outcome = decision(snapshot == current, self._check_escape(task_id, stop), current is not None)
+                stopped = self._check_escape(task_id, stop)
+                same = check_step((snapshot,), (current,), stopped) == "next"
+                outcome = decision(same, stopped, snapshot is not None and current is not None)
                 if outcome != "next":
                     self._audit_step(task_id, index, "stopped" if outcome == "stop" else "paused")
                     self._finish(task_id, "paused", "Target changed. Review the task before trying again.")
                     return
-                result = self._adapter.execute(step, current, stop)
+                if handoff_deadline is not None and time.monotonic() >= handoff_deadline:
+                    self._audit_step(task_id, index, "paused")
+                    self._finish(task_id, "paused", "Focus timed out. No draft was inserted.")
+                    return
+                if self._check_escape(task_id, stop):
+                    self._audit_step(task_id, index, "stopped")
+                    break
+                action_stop = _DeadlineStop(stop, handoff_deadline) if handoff_deadline is not None else stop
+                result = self._adapter.execute(step, current, action_stop)
                 deadline = time.monotonic() + VERIFY_SECONDS
                 verified = False
                 while not self._check_escape(task_id, stop) and time.monotonic() < deadline:
