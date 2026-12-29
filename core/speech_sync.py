@@ -5,6 +5,14 @@ import re
 import threading
 
 
+def finish_text_stream(queue, turn, streamed_text, answer, has_presentation):
+    """Return the unspoken tail only for a matching, non-visual answer."""
+    if has_presentation or streamed_text.strip() != answer.strip():
+        queue.cancel(turn)
+        return None
+    return queue.feed(turn, "", True)
+
+
 def math_segments(lesson):
     """Use the same presented steps, answer and check as the lesson card."""
     lines = [f"{step['equation']}. {step['why']}" for step in lesson["steps"]]

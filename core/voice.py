@@ -38,6 +38,46 @@ RATE = 16000
 WIDTH = 2
 
 
+class SentenceQueue:
+    """Collect ordered text deltas and release complete sentences once per turn."""
+
+    _boundary = re.compile(r"""[.!?…]+["'”’)]*(?=\s)""")
+    _abbreviation = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|e\.g|i\.e)\.$", re.I)
+
+    def __init__(self) -> None:
+        self._turn = -1
+        self._pending = ""
+        self._closed = False
+
+    def feed(self, turn: int, delta: str, final: bool) -> list[str]:
+        if turn < self._turn:
+            return []
+        if turn > self._turn:
+            self._turn, self._pending, self._closed = turn, "", False
+        if self._closed:
+            return []
+        self._pending += delta
+        result = []
+        start = 0
+        for match in self._boundary.finditer(self._pending):
+            part = self._pending[start:match.end()].strip()
+            if self._abbreviation.search(part):
+                continue
+            if part:
+                result.append(part)
+            start = match.end()
+        self._pending = self._pending[start:].lstrip()
+        if final:
+            if self._pending.strip():
+                result.append(self._pending.strip())
+            self._pending, self._closed = "", True
+        return result
+
+    def cancel(self, turn: int) -> None:
+        if turn >= self._turn:
+            self._turn, self._pending, self._closed = turn, "", True
+
+
 def choose_locale(text: str, preferred: str) -> str:
     """Choose a locale from the transcribed words, preserving the preference on ties."""
     original = text.casefold().replace("i\u0307", "i")

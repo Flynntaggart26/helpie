@@ -10,6 +10,7 @@ import mimetypes
 import os
 import re
 import socket
+import textwrap
 import threading
 import time
 import traceback
@@ -57,7 +58,7 @@ import viewport_guard
 import windows_file_identity
 from brain import (Brain, SCENE_PROTOCOL, VISUAL_SCHEMA_VERSION, VISUAL_RESPONSE_MARKER,
                    _parse_visual_response, _sample_graph, current_screen_request, selection_applies)
-from voice import Listener, Speaker, WakeWordListener, choose_locale, list_microphones
+from voice import Listener, SentenceQueue, Speaker, WakeWordListener, choose_locale, list_microphones
 
 ROOT = config.APP_DIR
 UI_DIR = ROOT / "ui"
@@ -954,9 +955,40 @@ class App:
         self._ensure_speech_sync()
         with self._speech_schedule_lock:
             self._close_active_lesson()
+            if getattr(self, "_stream_speech_owner", None) is not None:
+                self.speaker.stop()
+                self._stream_speech_owner = None
             self._speech_turn_id += 1
             self.clear_visual_annotations()
             return self._speech_turn_id
+
+    def _queue_stream_sentence(self, turn_id, sentence, cancel_event):
+        """Queue plain chat speech only while this turn still owns the speaker."""
+        with self._speech_schedule_lock:
+            if (turn_id != self._speech_turn_id or cancel_event.is_set()
+                    or getattr(self, "_no_voice", False)):
+                return False
+            if getattr(self, "_stream_speech_owner", None) != turn_id:
+                with self._speech_sync_lock:
+                    previous = self._speech_sync
+                    self._speech_sync = None
+                    self._speech_sync_state = None
+                    if previous:
+                        previous.cancel()
+                if previous:
+                    self.speaker.stop()
+            pieces = textwrap.wrap(sentence, width=4096) if len(sentence) > 4096 else [sentence]
+            queued = self.speaker.say_segments(pieces, lambda _: None)
+            if queued:
+                self._stream_speech_owner = turn_id
+                self._mark_reply_metric("audio")
+            return queued
+
+    def _cancel_stream_speech(self, turn_id):
+        with self._speech_schedule_lock:
+            if getattr(self, "_stream_speech_owner", None) == turn_id:
+                self._stream_speech_owner = None
+                self.speaker.stop()
 
     def _close_active_lesson(self):
         session = getattr(self, "_active_lesson", None)
@@ -1239,6 +1271,7 @@ class App:
         self._ensure_speech_sync()
         with self._speech_schedule_lock:
             self._speech_turn_id += 1
+            self._stream_speech_owner = None
             self._close_active_lesson()
             with self._speech_sync_lock:
                 plan = self._speech_sync
@@ -1661,6 +1694,10 @@ class App:
         stream_timer = None
         stream_lock = threading.RLock()
         stream_closed = False
+        speech_turn = self._visual_turn.speech_turn_id
+        sentence_queue = SentenceQueue()
+        spoken_text = ""
+        speech_queued = False
 
         def flush_stream():
             nonlocal stream_seq, stream_pending, stream_timer
@@ -1684,10 +1721,14 @@ class App:
                 stream_pending = ""
 
         def stream_piece(piece):
-            nonlocal stream_pending, stream_timer
+            nonlocal stream_pending, stream_timer, spoken_text, speech_queued
             with stream_lock:
                 if stream_closed or (cancel_event and cancel_event.is_set()) or (thread and self.history.current != thread):
                     return
+                spoken_text += piece
+                for sentence in sentence_queue.feed(speech_turn, piece, False):
+                    if self._queue_stream_sentence(speech_turn, sentence, cancel_event):
+                        speech_queued = True
                 stream_pending += piece
                 if not stream_seq:
                     flush_stream()
@@ -1772,6 +1813,8 @@ class App:
             flush_stream()
             stream_closed = True
         if (cancel_event and cancel_event.is_set()) or (thread and self.history.current != thread):
+            sentence_queue.cancel(speech_turn)
+            self._cancel_stream_speech(speech_turn)
             if stream_seq:
                 self.bus.push({"type": "stream_cancel", "turn": stream_turn, "thread": thread})
             return ""
@@ -1837,6 +1880,19 @@ class App:
         if source in {"chat", "companion"} and lesson and response_id:
             self._suggestion_completed(thread, suggestion_turn, response_id, "lesson", cancel_event,
                                        self._visual_turn.speech_turn_id)
+        # A replaced response (such as an action proposal) must not replay
+        # the streamed text as a second answer.
+        streamed_speech = False
+        tail = (speech_sync.finish_text_stream(sentence_queue, speech_turn, spoken_text, answer, bool(plan))
+                if speech_queued else None)
+        if speech_queued and tail is not None:
+            for sentence in tail:
+                self._queue_stream_sentence(speech_turn, sentence, cancel_event)
+            streamed_speech = True
+        elif speech_queued:
+            self._cancel_stream_speech(speech_turn)
+        if streamed_speech:
+            return answer
         if cancel_event:
             with self._voice_turn_guard:
                 if not cancel_event.is_set():
@@ -2050,6 +2106,9 @@ class App:
                 turn = getattr(self, "_active_streams", {}).pop(cancel, None)
                 if turn:
                     self.bus.push({"type": "stream_cancel", "turn": turn})
+        owner = getattr(self, "_stream_speech_owner", None)
+        if owner is not None:
+            self._cancel_stream_speech(owner)
 
     # -- settings -------------------------------------------------------- #
     def public_cfg(self) -> dict:
