@@ -39,6 +39,8 @@ def _now() -> str:
 def _valid_history(raw) -> bool:
     return isinstance(raw, list) and all(
         isinstance(chat, dict) and isinstance(chat.get("messages"), list)
+        and all(field not in chat or isinstance(chat[field], str)
+                for field in ("id", "title", "created", "updated"))
         and all(isinstance(message, dict) and isinstance(message.get("text"), str)
                 and bool(message["text"])
                 and ("role" not in message or isinstance(message["role"], str))

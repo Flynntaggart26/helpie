@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -17,7 +18,7 @@ class Contract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(history, "PATH", Path(tmp) / "history.json"), \
                 patch.object(history.config, "DATA_DIR", Path(tmp)):
             store = history.History(recall_enabled=True)
-            replace = Path.replace
+            replace = os.replace
             attempts = []
 
             def transient(source, target):
@@ -26,15 +27,15 @@ class Contract(unittest.TestCase):
                     raise PermissionError("temporary lock")
                 return replace(source, target)
 
-            with patch.object(Path, "replace", transient), patch("time.sleep"):
+            with patch.object(os, "replace", transient), patch("time.sleep"):
                 store._save(strict=True)
             self.assertEqual(len(attempts), 3)
             self.assertTrue(history.PATH.exists())
-            with patch.object(Path, "replace", side_effect=PermissionError("locked")) as failing, patch("time.sleep"):
+            with patch.object(os, "replace", side_effect=PermissionError("locked")) as failing, patch("time.sleep"):
                 with self.assertRaises(PermissionError):
                     store._save(strict=True)
                 self.assertLessEqual(failing.call_count, 5)
-            with patch.object(Path, "replace", side_effect=OSError("other")) as failing, patch("time.sleep"):
+            with patch.object(os, "replace", side_effect=OSError("other")) as failing, patch("time.sleep"):
                 with self.assertRaises(OSError):
                     store._save(strict=True)
                 self.assertEqual(failing.call_count, 1)

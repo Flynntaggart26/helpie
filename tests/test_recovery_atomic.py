@@ -101,6 +101,28 @@ class RecoveryAtomicTests(unittest.TestCase):
                 store.append("user", "new message")
             self.assertEqual(len(json.loads(path.read_text(encoding="utf-8"))[0]["messages"]), 2)
 
+    def test_invalid_chat_metadata_preserved(self):
+        with temporary_project_dir() as directory:
+            path = Path(directory) / "history.json"
+            for field, value in (("id", {}), ("title", 42), ("created", None), ("updated", [])):
+                with self.subTest(field=field):
+                    original = json.dumps([{field: value, "messages": [{"text": "old"}]}]).encode()
+                    path.write_bytes(original)
+                    with patch.object(history, "PATH", path):
+                        store = history.History()
+                        store.append("user", "new")
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_invalid_recall_link_is_still_removed(self):
+        with temporary_project_dir() as directory:
+            path = Path(directory) / "history.json"
+            path.write_text('[{"id":"old","messages":[{"text":"old"}],"recall_note":42}]',
+                            encoding="utf-8")
+            with patch.object(history, "PATH", path):
+                store = history.History(recall_enabled=False)
+                self.assertEqual(store.current, "old")
+            self.assertNotIn("recall_note", json.loads(path.read_text(encoding="utf-8"))[0])
+
     def test_failed_legacy_migration_removes_all_plaintext_fields(self):
         with temporary_project_dir() as directory:
             root = Path(directory)
