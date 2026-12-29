@@ -11,3 +11,18 @@ def fits(parts: int, labels: int, vertices: int) -> bool:
 # Conservative unique-vertex counts for the meshes in ui/note-3d.js.
 VERTICES = {"ellipsoid": 262, "box": 8, "cone": 21, "fin": 6,
             "cylinder": 40, "torus": 160, "pyramid": 5}
+
+
+def fits_mesh_budget(primitives, labels) -> bool:
+    """Check the complete mesh cost before validating individual parts."""
+    if not isinstance(primitives, list) or not isinstance(labels, list):
+        return False
+    if not fits(len(primitives), len(labels), 0):
+        return False
+    total = 0
+    for part in primitives:
+        kind = part.get("kind") if isinstance(part, dict) else None
+        if not isinstance(kind, str) or kind not in VERTICES:
+            return False
+        total += VERTICES[kind]
+    return fits(len(primitives), len(labels), total)

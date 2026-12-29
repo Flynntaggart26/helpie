@@ -315,15 +315,6 @@ def _schematic_fallback(subject):
             [{"kind": "scene2d", "scene": note_scene.schematic_diagram(subject)}])
 
 
-def _scene_matches_subject(scene, subject):
-    terms = {
-        "atom": r"\b(?:atom|atomic|nucleus|proton|neutron|electron|orbital)s?\b",
-        "cone": r"\b(?:cone|apex|base|radius|height|slant)\b",
-        "heart": r"\b(?:heart|atrium|atria|ventricle|aorta|valve)s?\b",
-    }
-    return any(re.search(terms[subject], label["text"], re.I) for label in scene["labels"])
-
-
 def generate_paper_scene(llm, text: str, cancel_event=None) -> tuple[str, list[dict]]:
     if cancel_event is not None and cancel_event.is_set():
         return "", []
@@ -344,11 +335,14 @@ def generate_paper_scene(llm, text: str, cancel_event=None) -> tuple[str, list[d
     marker = "[[HELPIE_SCENE]]"
     prompt = SCENE_PROTOCOL + " Request: " + text[:1000]
     try:
-        answer, scene = _drawing_payload(_drawing_chat(llm, prompt, cancel_event), marker, note_scene.validate_model_scene)
+        answer, scene = _drawing_payload(_drawing_chat(llm, prompt, cancel_event), marker, note_scene.validate_scene)
         if cancel_event is not None and cancel_event.is_set():
             return "", []
-        if subject and not _scene_matches_subject(scene, subject):
-            return _schematic_fallback(subject)
+        scene = note_scene.checked_scene(scene, subject or "")
+        if scene is None:
+            if subject:
+                return _schematic_fallback(subject)
+            return "I could not represent that reliably as a 3D scene. Try a simpler subject.", []
         return answer.strip() or "Here is your 3D illustration.", [{"kind": "scene3d", "scene": scene}]
     except (ValueError, TypeError, RecursionError, UnicodeError):
         if cancel_event is not None and cancel_event.is_set():

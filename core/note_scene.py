@@ -198,8 +198,8 @@ def validate_scene(scene):
     primitives, labels, camera = scene["primitives"], scene["labels"], scene["camera"]
     if not isinstance(primitives, list) or not 1 <= len(primitives) <= 64:
         raise ValueError("A scene needs 1 to 64 primitives.")
-    if not isinstance(labels, list) or not scene_budget.fits(len(primitives), len(labels), 0):
-        raise ValueError("A scene can have up to 16 labels.")
+    if not scene_budget.fits_mesh_budget(primitives, labels):
+        raise ValueError("Scene exceeds the rendering budget or contains an unknown part.")
     if not isinstance(camera, dict) or set(camera) != {"yaw", "pitch", "zoom"}:
         raise ValueError("Invalid scene camera.")
     clean = {"version": 1, "primitives": [], "labels": [], "camera": {
@@ -277,6 +277,30 @@ def validate_model_scene(scene):
             label["part"] = part["id"]
     clean["schematic"] = True
     return validate_scene(clean)
+
+
+_SUBJECT_LABELS = {
+    "atom": r"\b(?:atom|atomic|nucleus|protons?|neutrons?|electrons?|orbitals?)\b",
+    "cone": r"\b(?:cone|apex|slant)\b",
+    "heart": r"\b(?:heart|atrium|atria|ventricles?|aorta|valves?)\b",
+    "shark": r"\b(?:shark|dorsal fin|pectoral fin|gill slits|caudal fin)\b",
+}
+
+
+def checked_scene(payload: dict, subject: str) -> dict | None:
+    """Validate a model proposal and check known subjects against its labels."""
+    try:
+        scene = validate_model_scene(payload)
+    except (ValueError, TypeError, OverflowError, RecursionError, UnicodeError):
+        return None
+    subject = subject.strip().casefold() if isinstance(subject, str) else ""
+    if subject in _SUBJECT_LABELS:
+        labels = "\n".join(label["text"] for label in scene["labels"])
+        if not re.search(_SUBJECT_LABELS[subject], labels, re.I):
+            return None
+        if any(re.search(pattern, labels, re.I) for name, pattern in _SUBJECT_LABELS.items() if name != subject):
+            return None
+    return scene
 
 
 def shark_scene():
