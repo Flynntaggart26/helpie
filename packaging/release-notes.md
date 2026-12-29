@@ -25,10 +25,9 @@ also replace the published digest.
 
 ## What changed
 
-- Explore illustrated notes with zoomable 2D diagrams and rotatable 3D scenes. Use Front, Side and Top to change the viewing angle.
-- Follow step-by-step math lessons with visual cues, narration timing and lesson recall.
-- Mark an area with a cursor trail while talking to focus a screen question.
-- Try dictation, connected app settings and revised desktop controls.
-- Review desktop action plans before approval. Draft insertion waits for the verified target window and supports cancellation.
+- Stream text responses and improve speech synchronization for informational requests.
+- Add optional local Ollama startup and vision model selection.
+- Improve visual notes, 2D and 3D diagrams, screen selection, and desktop action verification.
+- Improve settings access, chat recovery, data persistence, and update verification.
 
-Desktop automation and mixed-DPI layouts still need real-world testing. Model-generated diagrams depend on the selected provider.
+Real microphone, desktop automation, installer upgrades and model performance still need broader Windows validation.
