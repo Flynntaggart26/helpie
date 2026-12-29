@@ -11,6 +11,7 @@ class PushToTalkGate:
         self.hold_h = hold_h
         self.h_since = None
         self.h_consumed = False
+        self.hold_started = threading.Event()
         self.lock = threading.Lock()
         self.keys = set()
         self.ready = False
@@ -18,19 +19,25 @@ class PushToTalkGate:
         self.active = None
         self.actions = queue.SimpleQueue()
 
-    def set_ready(self, ready):
+    def _advance_hold(self):
+        """Called with the lock held. Readiness alone never starts a short tap."""
+        if self.h_since is None:
+            return
+        elapsed = time.monotonic() - self.h_since
+        if elapsed >= 3:
+            self.h_since = None
+        elif elapsed >= .35 and self.ready and self.keys == {"ctrl", "h"} and self.active is None:
+            self.h_since = None
+            self.active = object()
+            self.actions.put(("start", self.active))
+
+    def set_ready(self, ready: bool) -> None:
         with self.lock:
             self.ready = bool(ready)
             if not self.ready and self.active is not None:
                 self.active = None
                 self.actions.put(("stop", None))
-            if self.h_since is not None and self.ready:
-                elapsed = time.monotonic() - self.h_since
-                if elapsed >= .35:
-                    self.h_since = None
-                    if elapsed < 3 and self.keys == {"ctrl", "h"} and self.active is None:
-                        self.active = object()
-                        self.actions.put(("start", self.active))
+            self._advance_hold()
 
     def current(self, token):
         with self.lock:
@@ -49,7 +56,10 @@ class PushToTalkGate:
                     if first and self.keys == {"ctrl", "h"} and self.active is None:
                         self.h_consumed = True
                         self.h_since = time.monotonic()
+                        self.hold_started.set()
                         self.actions.put(("summon", None))
+                    elif not first:
+                        self._advance_hold()
                     return not self.h_consumed
                 if key != "ctrl":
                     self.h_since = None

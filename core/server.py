@@ -55,7 +55,7 @@ import viewport_guard
 import windows_file_identity
 from brain import (Brain, SCENE_PROTOCOL, VISUAL_SCHEMA_VERSION, VISUAL_RESPONSE_MARKER,
                    _parse_visual_response, _sample_graph, current_screen_request, selection_applies)
-from voice import Listener, Speaker, WakeWordListener, list_microphones
+from voice import Listener, Speaker, WakeWordListener, choose_locale, list_microphones
 
 ROOT = config.APP_DIR
 UI_DIR = ROOT / "ui"
@@ -1864,7 +1864,14 @@ class App:
                         result = "I could not insert the dictation into that field."
                     self.bus.push({"type": "hint", "text": result})
                     break
-                self.bus.push({"type": "heard", "text": text})
+                preferred = "en-US" if multilingual else self.cfg.get("language", "en-US")
+                locale = choose_locale(text, preferred)
+                if not self.cfg.get("voice"):
+                    # Honor a configured voice. Only select a fallback when none is set.
+                    fallback = next((item["id"] for item in VOICES if item["id"].startswith(locale + "-")), None)
+                    if fallback:
+                        self.speaker.update(voice=fallback)
+                self.bus.push({"type": "heard", "text": text, "locale": locale})
                 self._listening = False
                 self.reply(text, source="chat" if reason == "chat" else "companion",
                            cancel_event=cancel_event)
@@ -2285,11 +2292,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"available": app.recycle_broker.available(),
                             "items": app.recycle_broker.recent()})
                 return
+            if path == "/api/microphones":
+                self._json({"mics": list_microphones()})
+                return
             if path == "/api/init":
                 current = app.history.current_chat()
                 self._json({
                     "settings": app.public_cfg(),
-                    "mics": list_microphones(),
                     "voices": VOICES,
                     "languages": LANGUAGES,
                     "version": updater.current_version(),

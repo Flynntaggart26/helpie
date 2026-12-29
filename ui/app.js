@@ -209,6 +209,7 @@ function setStatus(value, detail) {
 }
 
 function setView(view) {
+  const openingSettings = view === "settings" && state.view !== "settings";
   if (state.view === "settings" && view !== "settings") learningPreview?.cancel();
   state.view = view;
   document.querySelectorAll(".nav-item").forEach((item) => {
@@ -246,6 +247,7 @@ function setView(view) {
   if (view === "settings") {
     setSettingsPage(state.settingsPage || "general");
     refreshNav();
+    if (openingSettings) loadMicrophones();
   }
   if (view === "tiny") {
     startTinyDashboard();
@@ -1518,6 +1520,31 @@ function fillSelect(select, items, value, labelKey, valueKey) {
   if (value !== null && value !== undefined) select.value = String(value);
 }
 
+let microphoneRequest = 0;
+
+function renderMicrophones(selected) {
+  const devices = [{ index: "", name: "System default" }, ...state.mics];
+  const value = String(selected ?? "");
+  if (!devices.some(device => String(device.index) === value)) {
+    devices.push({ index: value, name: `Unavailable device (${value})` });
+  }
+  fillSelect($("set-mic"), devices, value, "name", "index");
+}
+
+async function loadMicrophones() {
+  const request = ++microphoneRequest;
+  try {
+    const data = await api("/api/microphones");
+    if (request !== microphoneRequest || state.view !== "settings" || !Array.isArray(data.mics)) return;
+    // Keep any selection made while enumeration was in progress.
+    const selected = $("set-mic").value;
+    state.mics = data.mics;
+    renderMicrophones(selected);
+  } catch (_) {
+    // Keep the previous list and selection if enumeration fails.
+  }
+}
+
 function applyTheme(theme) {
   const selected = ["dark", "light", "high-contrast"].includes(theme) ? theme : "dark";
   for (const element of [document.body, document.documentElement]) {
@@ -1530,8 +1557,7 @@ function applySettings() {
   const s = state.settings || {};
   learningPreview?.load(s.teaching_v1);
 
-  fillSelect($("set-mic"), [{ index: "", name: "System default" }, ...state.mics],
-    s.mic_index === null || s.mic_index === undefined ? "" : s.mic_index, "name", "index");
+  renderMicrophones(s.mic_index);
   fillSelect($("set-voice"), state.voices, s.voice, "label", "id");
   fillSelect($("set-language"), state.languages, s.language, "label", "id");
 

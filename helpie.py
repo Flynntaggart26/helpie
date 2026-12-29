@@ -217,7 +217,11 @@ def main() -> None:
                 push_to_talk_gate.set_ready(ready)
             except Exception:
                 push_to_talk_gate.set_ready(False)
-            time.sleep(.06 if push_to_talk_gate.h_since is not None else .3)
+            if push_to_talk_gate.h_since is not None:
+                time.sleep(.06)
+            else:
+                push_to_talk_gate.hold_started.wait(.3)
+                push_to_talk_gate.hold_started.clear()
 
     def run_talk_actions() -> None:
         while not app._closing:

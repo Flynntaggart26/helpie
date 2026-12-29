@@ -12,6 +12,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import unicodedata
 from collections import deque
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -35,6 +36,32 @@ except Exception:
 CHUNK = 640
 RATE = 16000
 WIDTH = 2
+
+
+def choose_locale(text: str, preferred: str) -> str:
+    """Choose a locale from the transcribed words, preserving the preference on ties."""
+    original = text.casefold().replace("i\u0307", "i")
+    tokens = re.findall(r"[^\W\d_]+", original, flags=re.UNICODE)
+    words = []
+    for token in tokens:
+        normalized = unicodedata.normalize("NFKD", token.replace("ı", "i"))
+        words.append("".join(c for c in normalized if not unicodedata.combining(c)))
+    turkish = {"merhaba", "selam", "lutfen", "evet", "hayir", "tamam", "bak", "bakin",
+               "goster", "gosterir", "ac", "kapat", "nedir", "nasil", "icin", "ve", "bir",
+               "bana", "simdi", "coz", "anlat", "tesekkurler", "musun", "misin"}
+    english = {"hello", "hi", "please", "yes", "no", "okay", "ok", "look", "at", "my",
+               "screen", "show", "open", "close", "what", "how", "the", "and", "for",
+               "this", "that", "can", "you", "solve", "explain", "thanks", "thank", "next"}
+    # Common Turkish inflections of screen and display commands.
+    stems = ("ekran", "goster", "anlat", "coz")
+    tr = sum(word in turkish or any(word.startswith(stem) for stem in stems)
+             or any(c in token for c in "çğıöşü") for word, token in zip(words, tokens))
+    en = sum(word in english for word in words)
+    if tr > en:
+        return "tr-TR"
+    if en > tr:
+        return preferred if preferred.startswith("en-") else "en-US"
+    return preferred
 
 
 # --------------------------------------------------------------------------- #
