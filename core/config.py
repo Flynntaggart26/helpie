@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 from teaching_profile import normalize as normalize_teaching
@@ -43,6 +46,47 @@ DATA_DIR = _data_dir()
 SETTINGS_PATH = DATA_DIR / "settings.json"
 NOTES_PATH = DATA_DIR / "notes.md"
 PORT_PATH = DATA_DIR / "port.txt"
+_WRITE_LOCK = threading.RLock()
+
+
+def atomic_json(path: Path, value: dict | list) -> None:
+    """Replace a JSON file only after its complete contents reach the OS."""
+    with _WRITE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                             prefix=path.name + ".", suffix=".tmp",
+                                             delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(value, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Windows scanners and sync clients can briefly hold the destination.
+            for attempt in range(5):
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.01 * (2 ** attempt))
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
+def _validate_json_file(path: Path, expected: type):
+    """Keep unreadable or malformed existing data available for recovery."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (ValueError, UnicodeError) as exc:
+        raise OSError("Existing JSON is invalid; it was not overwritten.") from exc
+    if not isinstance(raw, expected):
+        raise OSError("Existing JSON has an unexpected format; it was not overwritten.")
+    return raw
 
 DEFAULTS = {
     "teaching_v1": normalize_teaching({}),
@@ -108,7 +152,7 @@ def load() -> dict:
             if not isinstance(raw, dict):
                 raw = {}
             cfg = _merge(cfg, raw)
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
             raw = {}
 
     cfg["teaching_v1"] = normalize_teaching(cfg.get("teaching_v1"))
@@ -129,11 +173,19 @@ def load() -> dict:
     if legacy_plaintext:
         try:
             save(cfg)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError) as exc:
             for field in legacy_plaintext:
                 cfg[field] = ""
                 raw.pop(field, None)
-            SETTINGS_PATH.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Remove legacy plaintext after a protection failure when storage
+            # is available. Preserve the original on an I/O failure.
+            if isinstance(exc, RuntimeError):
+                try:
+                    with _WRITE_LOCK:
+                        _validate_json_file(SETTINGS_PATH, dict)
+                        atomic_json(SETTINGS_PATH, raw)
+                except OSError:
+                    pass
 
     if not cfg.get("api_key") and not cfg.get("api_key_env_disabled", False):
         cfg["api_key"] = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("HELPIE_API_KEY", "")
@@ -141,6 +193,12 @@ def load() -> dict:
 
 
 def save(cfg: dict) -> None:
+    with _WRITE_LOCK:
+        _validate_json_file(SETTINGS_PATH, dict)
+        _save_locked(cfg)
+
+
+def _save_locked(cfg: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     clean = dict(cfg)
     clean["teaching_v1"] = normalize_teaching(clean.get("teaching_v1"))
@@ -159,7 +217,7 @@ def save(cfg: dict) -> None:
         else:
             clean.pop(encrypted_field, None)
 
-    SETTINGS_PATH.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_json(SETTINGS_PATH, clean)
 
 
 def protect_secret(value: str) -> str:

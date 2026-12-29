@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
+import config
+import history
+
+
+def temporary_project_dir():
+    return tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
+
+
+class RecoveryAtomicTests(unittest.TestCase):
+    def test_atomic_json(self):
+        with temporary_project_dir() as directory:
+            path = Path(directory) / "sample.json"
+            config.atomic_json(path, {"v": 2})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"v": 2})
+
+    def test_disk_full_preserves_settings_and_history(self):
+        with temporary_project_dir() as directory:
+            root = Path(directory)
+            settings, chats = root / "settings.json", root / "history.json"
+            settings.write_bytes(b'{"v":1}')
+            chats.write_bytes(b'[]')
+            with patch.object(config, "DATA_DIR", root), patch.object(config, "SETTINGS_PATH", settings), \
+                 patch.object(history, "PATH", chats):
+                store = history.History()
+                with patch.object(config.os, "fsync", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        config.save({"user_name": "test"})
+                    store.append("user", "test")
+                self.assertEqual(settings.read_bytes(), b'{"v":1}')
+                self.assertEqual(chats.read_bytes(), b'[]')
+                self.assertEqual(set(root.iterdir()), {settings, chats})
+
+    def test_concurrent_writes_are_complete(self):
+        with temporary_project_dir() as directory:
+            path = Path(directory) / "sample.json"
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(lambda n: config.atomic_json(path, {"v": n, "text": str(n) * 1000}), range(80)))
+            value = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(value["text"], str(value["v"]) * 1000)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_malformed_settings_and_history_are_not_overwritten(self):
+        with temporary_project_dir() as directory:
+            root = Path(directory)
+            settings, chats = root / "settings.json", root / "history.json"
+            settings.write_bytes(b'{broken')
+            chats.write_bytes(b'[broken')
+            with patch.object(config, "DATA_DIR", root), patch.object(config, "SETTINGS_PATH", settings), \
+                 patch.object(history, "PATH", chats):
+                cfg = config.load()
+                with self.assertRaises(OSError):
+                    config.save(cfg)
+                store = history.History()
+                store.append("user", "test")
+                self.assertEqual(settings.read_bytes(), b'{broken')
+                self.assertEqual(chats.read_bytes(), b'[broken')
+
+    def test_settings_encrypt_before_write(self):
+        with temporary_project_dir() as directory:
+            root = Path(directory)
+            path = root / "settings.json"
+            protector = Mock()
+            protector.protect.return_value = "protected"
+            with patch.object(config, "DATA_DIR", root), patch.object(config, "SETTINGS_PATH", path), \
+                 patch.object(config, "dpapi", protector):
+                config.save({"api_key": "synthetic"})
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["api_key_enc"], "protected")
+            self.assertNotIn("api_key", saved)
+
+    def test_unexpected_history_shape_is_preserved(self):
+        with temporary_project_dir() as directory:
+            path = Path(directory) / "history.json"
+            for original in (b'{"chats":[]}', b'[{"messages":null}]', b'\xff'):
+                with self.subTest(original=original):
+                    path.write_bytes(original)
+                    with patch.object(history, "PATH", path):
+                        store = history.History()
+                        store.append("user", "test")
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_replace_and_encryption_failures_preserve_settings(self):
+        with temporary_project_dir() as directory:
+            root = Path(directory)
+            path = root / "settings.json"
+            path.write_bytes(b'{"v":1}')
+            protector = Mock()
+            protector.protect.return_value = ""
+            with patch.object(config, "DATA_DIR", root), patch.object(config, "SETTINGS_PATH", path), \
+                 patch.object(config, "dpapi", protector):
+                with self.assertRaises(RuntimeError):
+                    config.save({"api_key": "synthetic"})
+                with patch.object(config.os, "replace", side_effect=OSError("failed")):
+                    with self.assertRaises(OSError):
+                        config.save({"user_name": "test"})
+            self.assertEqual(path.read_bytes(), b'{"v":1}')
+            self.assertEqual(list(root.iterdir()), [path])

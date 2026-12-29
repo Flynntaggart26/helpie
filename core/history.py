@@ -8,7 +8,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 import threading
-import time
 import uuid
 from collections import deque
 from typing import Optional
@@ -37,6 +36,14 @@ def _now() -> str:
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
+def _valid_history(raw) -> bool:
+    return isinstance(raw, list) and all(
+        isinstance(chat, dict) and isinstance(chat.get("messages", []), list)
+        and all(isinstance(message, dict) for message in chat.get("messages", []))
+        for chat in raw
+    )
+
+
 class History:
     def __init__(self, recall_enabled: bool = False) -> None:
         self._lock = threading.RLock()
@@ -51,7 +58,9 @@ class History:
     def _load(self) -> list[dict]:
         try:
             raw = json.loads(PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
+            return []
+        if not _valid_history(raw):
             return []
         chats = []
         for chat in raw if isinstance(raw, list) else []:
@@ -143,18 +152,11 @@ class History:
 
     def _save(self, *, strict: bool = False) -> None:
         try:
-            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-            temporary = PATH.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(self.chats, ensure_ascii=False, indent=2), encoding="utf-8")
-            # Windows scanners and sync clients can briefly hold the destination open.
-            for attempt in range(5):
-                try:
-                    temporary.replace(PATH)
-                    break
-                except PermissionError:
-                    if attempt == 4:
-                        raise
-                    time.sleep(0.01 * (2 ** attempt))
+            with config._WRITE_LOCK:
+                raw = config._validate_json_file(PATH, list)
+                if raw is not None and not _valid_history(raw):
+                    raise OSError("Existing history has an unexpected format; it was not overwritten.")
+                config.atomic_json(PATH, self.chats)
         except OSError:
             if strict:
                 raise
