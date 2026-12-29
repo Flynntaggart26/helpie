@@ -15,6 +15,7 @@ import time
 import traceback
 import uuid
 import unicodedata
+from contextlib import nullcontext
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -631,6 +632,7 @@ class App:
         self._suggestions = suggestion_policy.SuggestionWindow()
         self._dictating = False
         self._active_turns: set[threading.Event] = set()
+        self._active_streams: dict[threading.Event, str] = {}
         self._push_to_talk_stop = threading.Event()
         self._push_to_talk_stop.set()
         self._push_to_talk_guard = threading.Lock()
@@ -1455,6 +1457,8 @@ class App:
             self.scribble.finish(selection)
             with self._turns_lock:
                 self._active_turns.discard(cancel_event)
+                if hasattr(self, "_active_streams"):
+                    self._active_streams.pop(cancel_event, None)
 
     def _mark_reply_metric(self, stage):
         turn = getattr(getattr(self, "_visual_turn", None), "metric_turn", None)
@@ -1651,6 +1655,47 @@ class App:
         self.push_state("thinking")
         paper_request = None
         recallable = False
+        stream_turn = uuid.uuid4().hex
+        stream_seq = 0
+        stream_pending = ""
+        stream_timer = None
+        stream_lock = threading.RLock()
+        stream_closed = False
+
+        def flush_stream():
+            nonlocal stream_seq, stream_pending, stream_timer
+            with stream_lock:
+                if stream_timer:
+                    stream_timer.cancel()
+                    stream_timer = None
+                if (stream_closed or not stream_pending or (cancel_event and cancel_event.is_set())
+                        or (thread and self.history.current != thread)):
+                    return
+                # Serialize publication with stop so no chunk can follow its cancel event.
+                with getattr(self, "_turns_lock", None) or nullcontext():
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    if hasattr(self, "_active_streams"):
+                        self._active_streams[cancel_event] = stream_turn
+                    stream_seq += 1
+                    self._mark_reply_metric("text")
+                    self.bus.push({"type": "stream_text", "turn": stream_turn, "seq": stream_seq,
+                                   "text": stream_pending, "thread": thread})
+                stream_pending = ""
+
+        def stream_piece(piece):
+            nonlocal stream_pending, stream_timer
+            with stream_lock:
+                if stream_closed or (cancel_event and cancel_event.is_set()) or (thread and self.history.current != thread):
+                    return
+                stream_pending += piece
+                if not stream_seq:
+                    flush_stream()
+                elif stream_timer is None:
+                    stream_timer = threading.Timer(0.05, flush_stream)
+                    stream_timer.daemon = True
+                    stream_timer.start()
+
         try:
             selection_args = {"selection": selection} if selection and selection_applies(user_text) else {}
             if (source == "companion" and selection_applies(user_text) and not selection
@@ -1716,13 +1761,19 @@ class App:
                     source=source,
                     cancel_event=cancel_event,
                     **selection_args,
+                    **({"stream_callback": stream_piece} if source == "chat" and not recall else {}),
                     **({"lesson_context": recall} if recall else {}),
                     **thread_args,
                 )
         except Exception:
             traceback.print_exc()
             answer = "Something went wrong on my side, but I'm still here."
+        with stream_lock:
+            flush_stream()
+            stream_closed = True
         if (cancel_event and cancel_event.is_set()) or (thread and self.history.current != thread):
+            if stream_seq:
+                self.bus.push({"type": "stream_cancel", "turn": stream_turn, "thread": thread})
             return ""
         if (source == "companion" and isinstance(answer, str)
                 and answer.startswith("I found multiple questions. Choose one by number:")):
@@ -1775,7 +1826,8 @@ class App:
         if answer:
             self._mark_reply_metric("text")
         self.bus.push({"type": "message", "role": "assistant", "text": answer, "response_id": response_id,
-                       "turn": suggestion_turn, "thread": thread})
+                       "turn": suggestion_turn, "thread": thread,
+                       **({"stream_turn": stream_turn} if stream_seq else {})})
         lesson_meta = None
         if recallable and card_items and response_id:
             title = lesson.get("expression", "") if lesson else user_text
@@ -1995,6 +2047,9 @@ class App:
         with self._turns_lock:
             for cancel in self._active_turns:
                 cancel.set()
+                turn = getattr(self, "_active_streams", {}).pop(cancel, None)
+                if turn:
+                    self.bus.push({"type": "stream_cancel", "turn": turn})
 
     # -- settings -------------------------------------------------------- #
     def public_cfg(self) -> dict:
@@ -2869,23 +2924,25 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
             return
         if path == "/api/new_chat":
+            app.cancel_turns()
             app.brain.cancel_model_proposal()
             app.brain.llm.reset()
             app.brain.pending = None
             chat = app.history.new_chat()
             app.bus.push({"type": "history", "chats": app.history.list_chats()})
-            self._json({"ok": True, "chat": chat})
+            self._json({"ok": True, "chat": chat, "event_after": app.bus.last_id()})
             return
         if path == "/api/history/select":
             chat = app.history.select(str(body.get("id", "")))
             if not chat:
                 self._json({"error": "chat not found"}, 404)
                 return
+            app.cancel_turns()
             app.brain.cancel_model_proposal()
             app.brain.llm.reset()
             app.brain.pending = None
             app.bus.push({"type": "history", "chats": app.history.list_chats()})
-            self._json({"ok": True, "chat": chat})
+            self._json({"ok": True, "chat": chat, "event_after": app.bus.last_id()})
             return
         if path == "/api/history/delete":
             chat_id = str(body.get("id", ""))
@@ -2894,6 +2951,7 @@ class Handler(BaseHTTPRequestHandler):
             if removed:
                 app.brain.llm.reset()
                 if was_current:
+                    app.cancel_turns()
                     app.brain.cancel_model_proposal()
             app.bus.push({"type": "history", "chats": app.history.list_chats()})
             self._json({"ok": removed})

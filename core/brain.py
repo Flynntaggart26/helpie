@@ -32,7 +32,9 @@ import memory
 import routines
 import shutil
 import updater
-from llm import Brain as LlmBrain, VisionRequestError
+from llm import Brain as LlmBrain, VisionRequestError, StreamUnavailable, StreamInterrupted
+
+_chat_stream = contextvars.ContextVar("helpie_chat_stream", default=None)
 from dictation import Dictation, REVISION, EXPLICIT_REVISION
 
 # Used by the paper-card route for isolated, declarative model proposals.
@@ -1061,7 +1063,7 @@ class Brain:
 
     def handle(self, text: str, allow_screen_capture: bool = True,
                source: str = "chat", cancel_event: Optional[threading.Event] = None,
-               selection=None, lesson_context=None, thread=None) -> str:
+               selection=None, lesson_context=None, thread=None, stream_callback=None) -> str:
         with self._focus_lock:
             self._focus_generation += 1
             generation = self._focus_generation
@@ -1081,6 +1083,7 @@ class Brain:
                  (selection and source == "companion") or current_screen_request(text)
                  or (source == "companion" and (CONTEXTUAL_VISUAL_RE.search(text)
                                                  or COMPANION_PROBLEM_RE.fullmatch(text.strip()))))))
+        stream_token = _chat_stream.set(stream_callback if source == "chat" and not lesson_context else None)
         try:
             if source == "companion":
                 guided = self._guide_request(text.strip())
@@ -1098,6 +1101,7 @@ class Brain:
                     return lesson_context[0]["text"]
                 return self._handle(text)
         finally:
+            _chat_stream.reset(stream_token)
             self._focus_turn.reset(focus_token)
             self._screen_selection.reset(selection_token)
             self._turn_cancel.reset(cancel_token)
@@ -1705,7 +1709,40 @@ class Brain:
             return plugin_result
 
         if self.llm.available:
-            reply = self.llm.chat(raw)
+            callback = _chat_stream.get()
+            cancel = self._turn_cancel.get()
+            if callback and cancel is not None and not self._in_plan:
+                try:
+                    pieces = []
+                    pending = ""
+                    action = False
+                    for piece in self.llm.stream_text(raw, cancel):
+                        if cancel.is_set():
+                            return ""
+                        pieces.append(piece)
+                        if action:
+                            continue
+                        pending += piece
+                        marker = pending.find("[[")
+                        if marker >= 0:
+                            visible, pending, action = pending[:marker], "", True
+                        elif pending.endswith("["):
+                            visible, pending = pending[:-1], "["
+                        else:
+                            visible, pending = pending, ""
+                        if visible:
+                            callback(visible)
+                    if cancel.is_set():
+                        return ""
+                    if pending and not action:
+                        callback(pending)
+                    reply = "".join(pieces).strip()
+                except StreamUnavailable:
+                    reply = self.llm.chat(raw)
+                except StreamInterrupted:
+                    return "The model connection ended before the answer was complete. Please try again."
+            else:
+                reply = self.llm.chat(raw)
             if reply:
                 cleaned, action = self._extract_action(reply)
                 if action:

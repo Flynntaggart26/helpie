@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import codecs
 import contextvars
 import http.client
 import io
@@ -19,6 +20,33 @@ import requests
 
 _lesson_data = contextvars.ContextVar("helpie_lesson_data", default="")
 _thread_history = contextvars.ContextVar("helpie_thread_history", default=None)
+
+
+class StreamUnavailable(Exception):
+    """The provider does not support streaming. A classic request may be tried."""
+
+
+class StreamInterrupted(Exception):
+    """A stream ended without a complete response."""
+
+
+def _stream_lines(response, cancel):
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    pending = ""
+    # A small read size also delivers promptly from non-chunked HTTP servers.
+    for chunk in response.iter_content(chunk_size=1):
+        if cancel.is_set():
+            return
+        pending += decoder.decode(chunk)
+        if len(pending) > 1_048_576:
+            raise StreamInterrupted()
+        while "\n" in pending:
+            line, pending = pending.split("\n", 1)
+            yield line.rstrip("\r")
+    if not cancel.is_set():
+        pending += decoder.decode(b"", final=True)
+        if pending:
+            yield pending.rstrip("\r")
 
 _ollama_lock = threading.Lock()
 # Settings changes and the final launch decision share this lock.
@@ -415,6 +443,80 @@ class Brain:
             return self._chat(text)
         finally:
             _lesson_data.reset(token)
+
+    def stream_text(self, text: str, cancel: threading.Event):
+        """Yield plain chat text. Commit history only after a complete stream."""
+        if cancel.is_set():
+            return
+        if not self.available or self.provider not in {"openai", "ollama"}:
+            raise StreamUnavailable()
+        history = self.history
+        messages = [{"role": "system", "content": self._system()}]
+        messages.extend({"role": "user" if m["role"] == "user" else "assistant", "content": m["text"]}
+                        for m in history[-11:])
+        messages.append({"role": "user", "content": text})
+        ollama = self.provider == "ollama"
+        base = (self.ollama_url if ollama else self.openai_url).rstrip("/")
+        headers = {"Content-Type": "application/json"}
+        if not ollama and self.openai_key:
+            headers["Authorization"] = f"Bearer {self.openai_key}"
+        payload = ({"model": self.ollama_model, "messages": messages, "stream": True,
+                    "options": {"temperature": 0.75}} if ollama else
+                   {"model": self._openai_model(base), "messages": messages,
+                    "temperature": 0.75, "max_tokens": 500, "stream": True})
+        response = None
+        parts = []
+        complete = False
+        try:
+            response = requests.post(base + ("/api/chat" if ollama else "/chat/completions"),
+                                     headers=headers, json=payload, stream=True, timeout=(5, 240 if ollama else 45))
+            if response.status_code in {400, 404, 405, 415, 501}:
+                raise StreamUnavailable()
+            if response.status_code != 200:
+                raise StreamInterrupted()
+            content_type = response.headers.get("Content-Type", "")
+            if isinstance(content_type, str) and content_type.split(";", 1)[0].strip().lower() == "application/json":
+                raise StreamUnavailable()
+            for line in _stream_lines(response, cancel):
+                if cancel.is_set():
+                    return
+                if not line or (not ollama and not line.startswith("data:")):
+                    continue
+                data = line if ollama else line[5:].strip()
+                if data == "[DONE]":
+                    complete = True
+                    break
+                obj = json.loads(data)
+                if ollama:
+                    content = (obj.get("message") or {}).get("content", "")
+                    complete = obj.get("done") is True
+                else:
+                    choices = obj.get("choices") or []
+                    choice = choices[0] if choices else {}
+                    content = (choice.get("delta") or {}).get("content", "")
+                    complete = choice.get("finish_reason") is not None
+                if isinstance(content, str) and content:
+                    parts.append(content)
+                    yield content
+                if complete:
+                    break
+            if cancel.is_set():
+                return
+            if not complete or not "".join(parts).strip():
+                raise StreamInterrupted()
+            with self._history_lock:
+                if not cancel.is_set():
+                    history.extend([{"role": "user", "text": text},
+                                    {"role": "model", "text": "".join(parts).strip()}])
+                    del history[:-12]
+        except (StreamUnavailable, StreamInterrupted):
+            raise
+        except (requests.RequestException, ValueError, TypeError, AttributeError, UnicodeError) as exc:
+            if not cancel.is_set():
+                raise StreamInterrupted() from exc
+        finally:
+            if response is not None:
+                response.close()
 
     def _chat(self, text: str) -> Optional[str]:
         self.last_error = ""

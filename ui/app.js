@@ -173,13 +173,19 @@ async function closeChatPanel() {
 /* ------------------------------------------------------------------ */
 /*  Rendering                                                          */
 /* ------------------------------------------------------------------ */
-function addMessage(role, text, responseId = null) {
+function addMessage(role, text, responseId = null, draft = false) {
   if (!text) return;
   const row = document.createElement("div");
   row.className = "msg " + role;
   const label = role === "user" ? "You" : role === "assistant" ? "Helpie" : "Notice";
   row.innerHTML = `<div class="role">${label}</div><div class="body">${escapeHtml(text)}</div>`;
-  if (role === "assistant") {
+  if (role === "assistant" && !draft) attachMessagePaper(row, text, responseId);
+  $("messages").appendChild(row);
+  $("messages").scrollTop = $("messages").scrollHeight;
+  return row;
+}
+
+function attachMessagePaper(row, text, responseId) {
     const paper = document.createElement("button");
     paper.type = "button";
     paper.className = "message-paper";
@@ -190,11 +196,67 @@ function addMessage(role, text, responseId = null) {
       } catch (_) { toast("Could not open the paper card."); }
     };
     row.appendChild(paper);
-  }
-  $("messages").appendChild(row);
-  $("messages").scrollTop = $("messages").scrollHeight;
-  return row;
 }
+
+// A draft is updated only by increasing sequence numbers for its own chat.
+function createStreamView({thread, create, finish, remove}) {
+  const drafts = new Map(), closed = new Set();
+  let blocked = false, floor = 0;
+  function remember(turn) {
+    closed.add(turn);
+    if (closed.size > 200) closed.delete(closed.values().next().value);
+  }
+  return {
+    resume() { blocked = false; },
+    accepts(e) { return !e.thread || (e.thread === thread() && !(e.id <= floor)); },
+    reset(after = 0) {
+      blocked = true;
+      floor = Math.max(floor, after);
+      for (const [turn, draft] of drafts) { remove(draft.row); remember(turn); }
+      drafts.clear();
+    },
+    chunk(e) {
+      if (blocked || e.id <= floor || closed.has(e.turn) || e.thread !== thread() || !Number.isInteger(e.seq)) return;
+      let draft = drafts.get(e.turn);
+      if (!draft) {
+        if (e.seq !== 1) return;
+        draft = {row: create(), seq: 0};
+        drafts.set(e.turn, draft);
+      }
+      if (e.seq !== draft.seq + 1) return;
+      draft.seq = e.seq;
+      const body = draft.row.querySelector(".body");
+      body.textContent += e.text;
+    },
+    complete(e) {
+      if (closed.has(e.stream_turn) || blocked || e.id <= floor || e.thread !== thread()) return null;
+      const draft = drafts.get(e.stream_turn);
+      drafts.delete(e.stream_turn);
+      remember(e.stream_turn);
+      if (!draft) return undefined;
+      draft.row.querySelector(".body").textContent = e.text;
+      finish(draft.row, e);
+      return draft.row;
+    },
+    cancel(e) {
+      const draft = drafts.get(e.turn);
+      if (draft) remove(draft.row);
+      drafts.delete(e.turn);
+      remember(e.turn);
+    },
+  };
+}
+
+const streamView = createStreamView({
+  thread: () => state.currentChat,
+  create: () => {
+    const row = addMessage("assistant", " ", null, true);
+    row.querySelector(".body").textContent = "";
+    return row;
+  },
+  finish: (row, e) => attachMessagePaper(row, e.text, e.response_id),
+  remove: row => row.remove(),
+});
 
 function setStatus(value, detail) {
   const pill = $("status-pill");
@@ -1398,6 +1460,7 @@ async function send() {
       input.style.height = "auto";
     }
     nextSuggestion.clear();
+    streamView.resume();
     setStatus("thinking");
     requestAnimationFrame(() => { recordUiFeedback(submittedAt); });
     await api("/api/ask", { method: "POST", body: JSON.stringify({ text, source }) });
@@ -1419,7 +1482,9 @@ async function startListening(reason = "chat") {
 }
 
 
-function showChat(chat) {
+function showChat(chat, after = 0) {
+  streamView.reset(after);
+  streamView.resume();
   nextSuggestion.clear();
   state.currentChat = chat.id;
   loadChatRecall();
@@ -1432,6 +1497,7 @@ function showChat(chat) {
 }
 
 async function newChat() {
+  streamView.reset();
   nextSuggestion.clear();
   state.currentChat = null;
   $("messages").innerHTML = "";
@@ -1441,6 +1507,8 @@ async function newChat() {
   try {
     const data = await api("/api/new_chat", { method: "POST", body: "{}" });
     if (data.chat) state.currentChat = data.chat.id;
+    streamView.reset(data.event_after);
+    streamView.resume();
   } catch (error) {
     toast("Could not start a new chat.");
   }
@@ -1497,7 +1565,7 @@ function renderRecent(chats) {
     btn.addEventListener("click", async () => {
       nextSuggestion.clear();
       const chat = await api("/api/history/select", { method: "POST", body: JSON.stringify({ id: btn.dataset.id }) });
-      if (chat.chat) showChat(chat.chat);
+      if (chat.chat) showChat(chat.chat, chat.event_after);
     });
     btn.querySelector(".recent-del").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -2161,10 +2229,23 @@ async function installUpdate() {
 function handleEvent(event) {
   switch (event.type) {
     case "message": {
-      const row = addMessage(event.role, event.text, event.response_id);
+      if (!streamView.accepts(event)) break;
+      const row = event.stream_turn ? streamView.complete(event) : addMessage(event.role, event.text, event.response_id);
+      if (row === undefined) {
+        const fallback = addMessage(event.role, event.text, event.response_id);
+        nextSuggestion.message(event, fallback);
+        break;
+      }
+      if (row === null) break;
       nextSuggestion.message(event, row);
       break;
     }
+    case "stream_text":
+      streamView.chunk(event);
+      break;
+    case "stream_cancel":
+      streamView.cancel(event);
+      break;
     case "suggestion":
       nextSuggestion.show(event);
       break;
@@ -2620,7 +2701,7 @@ async function paletteBuild() {
       run: async () => {
         nextSuggestion.clear();
         const selected = await api("/api/history/select", { method: "POST", body: JSON.stringify({ id: chat.id }) });
-        if (selected.chat) showChat(selected.chat);
+        if (selected.chat) showChat(selected.chat, selected.event_after);
       },
     });
   }
@@ -3234,6 +3315,7 @@ function bind() {
     setView("chat");
   });
   $("tiny-mute").addEventListener("click", async () => {
+    streamView.reset();
     try {
       await api("/api/stop", { method: "POST", body: "{}" });
       $("tiny-status-text").textContent = "Muted";
@@ -4010,6 +4092,7 @@ async function pollOverlayState() {
 }
 
 async function stopOverlay() {
+  streamView.reset();
   clearOverlayAnnotations();
   try {
     await api("/api/stop", { method: "POST" });
@@ -4136,6 +4219,7 @@ async function boot() {
     button.title = "Stop and close Helpie companion";
     button.textContent = "×";
     button.addEventListener("click", async () => {
+      streamView.reset();
       button.disabled = true;
       try { await api("/api/stop", { method: "POST" }); }
       catch (_) { button.disabled = false; button.title = "Could not close Helpie. Try again."; }
