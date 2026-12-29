@@ -627,6 +627,7 @@ class App:
         self.session_id = uuid.uuid4().hex
         self.metrics = TurnMetrics()
         self.bus = EventBus()
+        self._chat_selection_lock = threading.Lock()
         self.state = "idle"
         self._listen_lock = threading.Lock()
         self._voice_turn_guard = threading.Lock()
@@ -3123,41 +3124,43 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
             return
         if path == "/api/new_chat":
-            app.cancel_turns()
-            app.brain.cancel_model_proposal()
-            app.brain.llm.reset()
-            app.brain.pending = None
-            chat = app.history.new_chat()
-            app.bus.push({"type": "history", "chats": app.history.list_chats()})
-            after = app.bus.push({"type": "chat_selected", "chat": chat})
+            with app._chat_selection_lock:
+                app.cancel_turns()
+                app.brain.cancel_model_proposal()
+                app.brain.llm.reset()
+                app.brain.pending = None
+                chat = app.history.new_chat()
+                app.bus.push({"type": "history", "chats": app.history.list_chats()})
+                after = app.bus.push({"type": "chat_selected", "chat": chat})
             self._json({"ok": True, "chat": chat, "event_after": after})
             return
         if path == "/api/history/select":
-            chat = app.history.select(str(body.get("id", "")))
-            if not chat:
-                self._json({"error": "chat not found"}, 404)
-                return
-            app.cancel_turns()
-            app.brain.cancel_model_proposal()
-            app.brain.llm.reset()
-            app.brain.pending = None
-            app.bus.push({"type": "history", "chats": app.history.list_chats()})
-            after = app.bus.push({"type": "chat_selected", "chat": chat})
+            with app._chat_selection_lock:
+                chat = app.history.select(str(body.get("id", "")))
+                if not chat:
+                    self._json({"error": "chat not found"}, 404)
+                    return
+                app.cancel_turns()
+                app.brain.cancel_model_proposal()
+                app.brain.llm.reset()
+                app.brain.pending = None
+                app.bus.push({"type": "history", "chats": app.history.list_chats()})
+                after = app.bus.push({"type": "chat_selected", "chat": chat})
             self._json({"ok": True, "chat": chat, "event_after": after})
             return
         if path == "/api/history/delete":
             chat_id = str(body.get("id", ""))
-            was_current = chat_id == app.history.current
-            removed = app.history.delete(chat_id)
-            if removed:
-                if was_current:
+            with app._chat_selection_lock:
+                was_current = chat_id == app.history.current
+                removed = app.history.delete(chat_id)
+                if removed and was_current:
                     app.cancel_turns()
                     app.brain.cancel_model_proposal()
                     app.brain.llm.reset()
                     app.brain.pending = None
-            app.bus.push({"type": "history", "chats": app.history.list_chats()})
-            if removed and was_current:
-                app.bus.push({"type": "chat_selected", "chat": app.history.get(app.history.current)})
+                app.bus.push({"type": "history", "chats": app.history.list_chats()})
+                if removed and was_current:
+                    app.bus.push({"type": "chat_selected", "chat": app.history.get(app.history.current)})
             self._json({"ok": removed})
             return
         if path == "/api/reminders/delete":

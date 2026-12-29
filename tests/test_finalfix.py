@@ -38,6 +38,7 @@ class FinalFixTests(unittest.TestCase):
                 store.append("user", "Saved")
                 active = store.new_chat()["id"]
                 app = Mock()
+                app._chat_selection_lock = threading.Lock()
                 app.history = store
                 app.bus = server.EventBus()
                 handler = server.Handler.__new__(server.Handler)
@@ -66,6 +67,7 @@ class FinalFixTests(unittest.TestCase):
                 store.append("user", "Saved")
                 active = store.new_chat()["id"]
                 app = Mock()
+                app._chat_selection_lock = threading.Lock()
                 app.history = store
                 app.bus = server.EventBus()
                 handler = server.Handler.__new__(server.Handler)
