@@ -9,6 +9,7 @@ const state = {
   languages: [],
   lastEvent: 0,
   busy: false,
+  feedbackMs: null,
   chatClosing: false,
   chatHidden: false,
   chatCloseGeneration: 0,
@@ -1367,6 +1368,7 @@ async function send() {
   const input = $("input");
   const text = input.value.trim();
   if (!text || state.busy) return;
+  const submittedAt = performance.now();
   state.busy = true;
   try {
     const source = document.body.classList.contains("desk-panel") ? "companion" : "chat";
@@ -1390,6 +1392,8 @@ async function send() {
       input.style.height = "auto";
     }
     nextSuggestion.clear();
+    setStatus("thinking");
+    requestAnimationFrame(() => { state.feedbackMs = performance.now() - submittedAt; });
     await api("/api/ask", { method: "POST", body: JSON.stringify({ text, source }) });
   } catch (error) {
     if (!input.value) input.value = text;

@@ -537,6 +537,52 @@ REMOVABLE_CREDENTIALS = frozenset({"api_key", "openai_key", "groq_speech_key", "
 # --------------------------------------------------------------------------- #
 #  Event bus (UI polls this)
 # --------------------------------------------------------------------------- #
+class TurnMetrics:
+    """Bounded, content-free timing for the most recently started turns."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._turns: dict[int, dict[str, int]] = {}
+        self._ids = itertools.count(1)
+        self._requests = 0
+
+    def begin(self) -> int:
+        with self._lock:
+            turn = next(self._ids)
+            self._record(turn, "start", time.monotonic_ns() // 1_000_000)
+            return turn
+
+    def _record(self, turn: int, stage: str, ms: int) -> None:
+        if stage not in {"start", "text", "audio", "done"}:
+            return
+        if turn not in self._turns:
+            if stage != "start":
+                return
+            self._turns[turn] = {}
+            if len(self._turns) > 100:
+                del self._turns[next(iter(self._turns))]
+        self._turns[turn].setdefault(stage, ms)
+
+    def mark(self, turn: int, stage: str, ms: int) -> None:
+        with self._lock:
+            self._record(turn, stage, ms)
+
+    def request(self) -> None:
+        with self._lock:
+            self._requests += 1
+
+    def summary(self) -> dict:
+        with self._lock:
+            stages = next(reversed(self._turns.values()), {})
+            start = stages.get("start")
+            def elapsed(stage):
+                end = stages.get(stage)
+                return max(0, end - start) if end is not None and start is not None else None
+            return {"first_ms": elapsed("text"), "audio_ms": elapsed("audio"),
+                    "total_ms": elapsed("done"), "turns": len(self._turns),
+                    "requests": self._requests}
+
+
 class EventBus:
     def __init__(self) -> None:
         self._items: list[dict] = []
@@ -574,6 +620,7 @@ class App:
             self.cfg["screen_capture_target_id"] = ""
         self._no_voice = os.environ.get("HELPIE_NO_VOICE") == "1"
         self.api_token = os.urandom(32).hex()
+        self.metrics = TurnMetrics()
         self.bus = EventBus()
         self.state = "idle"
         self._listen_lock = threading.Lock()
@@ -1044,10 +1091,14 @@ class App:
         if session:
             self._active_lesson = session
             session.command("play", session.snapshot()["epoch"])
+            if not getattr(self, "_no_voice", True):
+                self._mark_reply_metric("audio")
             return True
         if not plan:
             self._restore_annotation_visibility()
             self.speaker.say(answer)
+            if answer and not getattr(self, "_no_voice", True):
+                self._mark_reply_metric("audio")
             return True
         segments = plan.segments
         with self._visual_annotations_lock:
@@ -1098,6 +1149,7 @@ class App:
                         state["expires_at"] = time.monotonic() + state.get("duration_ms", 12000) / 1000
 
         if segments and self.speaker.say_segments([p for p, _, _ in segments], advance, finish):
+            self._mark_reply_metric("audio")
             return True
         finish(-1, False)
         return True
@@ -1337,12 +1389,28 @@ class App:
                 return ""
             self._active_turns.add(cancel_event)
         selection = self.scribble.claim() if source == "companion" else None
+        metrics = getattr(self, "metrics", None)
+        visual_turn = getattr(self, "_visual_turn", None)
+        turn = metrics.begin() if metrics and visual_turn else None
+        previous_turn = getattr(visual_turn, "metric_turn", None)
+        if visual_turn:
+            visual_turn.metric_turn = turn
         try:
             return self._reply_turn(user_text, source, cancel_event, selection)
         finally:
+            if turn is not None and not cancel_event.is_set():
+                metrics.mark(turn, "done", time.monotonic_ns() // 1_000_000)
+            if visual_turn:
+                visual_turn.metric_turn = previous_turn
             self.scribble.finish(selection)
             with self._turns_lock:
                 self._active_turns.discard(cancel_event)
+
+    def _mark_reply_metric(self, stage):
+        turn = getattr(getattr(self, "_visual_turn", None), "metric_turn", None)
+        metrics = getattr(self, "metrics", None)
+        if turn is not None and metrics:
+            metrics.mark(turn, stage, time.monotonic_ns() // 1_000_000)
 
     def present_card(self, title: str, body: str, items=None, strokes=None, note_id="", *, thread=None,
                      response_id=None, turn=None) -> bool:
@@ -1508,12 +1576,16 @@ class App:
         if followup or controlled or clarification:
             result = followup or controlled or clarification
             for role, text in (("user", user_text), ("assistant", result)):
+                if role == "assistant" and text:
+                    self._mark_reply_metric("text")
                 self.bus.push({"type": "message", "role": role, "text": text,
                                "turn": suggestion_turn, "thread": thread})
                 self.history.append(role, text, **thread_args)
             self.bus.push({"type": "history", "chats": self.history.list_chats()})
             if (followup or clarification) and (not cancel_event or not cancel_event.is_set()):
                 self.speaker.say(result)
+                if result and not getattr(self, "_no_voice", True):
+                    self._mark_reply_metric("audio")
             return result
         # Local math and other server-side routes can bypass Brain.handle.
         # An unrelated turn must also invalidate a pending screen choice.
@@ -1651,6 +1723,8 @@ class App:
                                       response_id=response_id, turn=suggestion_turn if lesson else None)
                 except ValueError:
                     pass
+        if answer:
+            self._mark_reply_metric("text")
         self.bus.push({"type": "message", "role": "assistant", "text": answer, "response_id": response_id,
                        "turn": suggestion_turn, "thread": thread})
         lesson_meta = None
@@ -2082,6 +2156,13 @@ class Handler(BaseHTTPRequestHandler):
 
     server_version = "Helpie/1.0"
 
+    def parse_request(self):
+        valid = super().parse_request()
+        metrics = getattr(self.app, "metrics", None)
+        if valid and metrics:
+            metrics.request()
+        return valid
+
     def log_message(self, fmt: str, *args) -> None:  # keep the console clean
         return
 
@@ -2298,6 +2379,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/health":
                 self._json({"ok": True, "version": updater.current_version()})
+                return
+            if path == "/api/metrics":
+                self._json(app.metrics.summary())
                 return
             if path == "/api/guide/status":
                 self._json({"available": app.brain.can_continue_guide()})
