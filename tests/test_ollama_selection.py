@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+import io
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -47,6 +48,57 @@ class OllamaSelectionTests(unittest.TestCase):
             connect.return_value.getresponse.return_value.status = 302
             self.assertIsNone(llm.list_ollama_models("http://localhost:11434"))
             self.assertEqual(connect.call_count, 1)
+
+    def test_slow_drip_headers_and_body_obey_total_deadline(self):
+        for response in (
+            b"HTTP/1.1 200 OK\r\nX-Slow: " + b"x" * 100 + b"\r\nContent-Length: 13\r\n\r\n{\"models\":[]}",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 113\r\n\r\n" + b" " * 100 + b'{"models":[]}',
+        ):
+            with self.subTest(response=response[:25]):
+                clock = [0.0]
+
+                class SlowReader(io.RawIOBase):
+                    def __init__(self, sock):
+                        self.sock = sock
+                        self.position = 0
+
+                    def readable(self):
+                        return True
+
+                    def readinto(self, target):
+                        if self.position == len(response):
+                            return 0
+                        if self.sock.timeout < 0.2:
+                            clock[0] += self.sock.timeout
+                            raise TimeoutError
+                        clock[0] += 0.2
+                        target[0] = response[self.position]
+                        self.position += 1
+                        return 1
+
+                class SlowSocket:
+                    timeout = 2
+
+                    def settimeout(self, timeout):
+                        self.timeout = timeout
+
+                    def setsockopt(self, *args):
+                        pass
+
+                    def sendall(self, data):
+                        pass
+
+                    def makefile(self, mode, buffering=None):
+                        raw = SlowReader(self)
+                        return raw if buffering == 0 else io.BufferedReader(raw)
+
+                    def close(self):
+                        pass
+
+                with patch.object(llm.time, "monotonic", side_effect=lambda: clock[0]), \
+                     patch.object(llm.http.client.socket, "create_connection", return_value=SlowSocket()):
+                    self.assertIsNone(llm.list_ollama_models("http://localhost:11434"))
+                self.assertLessEqual(clock[0], 8.01)
 
     def test_local_tags_and_show_are_used_for_capabilities(self):
         import json

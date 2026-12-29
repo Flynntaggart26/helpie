@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import contextvars
 import http.client
+import io
 import os
 import re
 import subprocess
@@ -24,6 +25,56 @@ _ollama_lock = threading.Lock()
 ollama_authority_lock = threading.RLock()
 _ollama_process = None
 _OLLAMA_START_TIMEOUT = 10.0
+
+
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Ollama lookup deadline expired")
+    return min(2, remaining)
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Apply the deadline on every underlying read, including buffered header reads."""
+    def __init__(self, sock, deadline: float):
+        self._sock = sock
+        self._deadline = deadline
+        self._raw = sock.makefile("rb", buffering=0)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self._sock.settimeout(_remaining_timeout(self._deadline))
+        count = self._raw.readinto(buffer)
+        _remaining_timeout(self._deadline)
+        return count
+
+    def close(self):
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineSocket:
+    """Keep socket operations within the lookup budget without background workers."""
+    def __init__(self, sock, deadline: float):
+        self._sock = sock
+        self._deadline = deadline
+
+    def sendall(self, data):
+        self._sock.settimeout(_remaining_timeout(self._deadline))
+        self._sock.sendall(data)
+        _remaining_timeout(self._deadline)
+
+    def makefile(self, mode):
+        if mode != "rb":
+            raise ValueError("Unsupported socket file mode")
+        return io.BufferedReader(_DeadlineReader(self._sock, self._deadline))
+
+    def close(self):
+        self._sock.close()
 
 
 def select_model(saved: str, models: list[dict], vision: bool) -> str | None:
@@ -58,11 +109,10 @@ def list_ollama_models(url: str) -> list[dict] | None:
     deadline = time.monotonic() + 8
 
     def request(method: str, path: str, payload=None):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=min(2, remaining))
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=_remaining_timeout(deadline))
         try:
+            connection.connect()
+            connection.sock = _DeadlineSocket(connection.sock, deadline)
             body = json.dumps(payload).encode("utf-8") if payload is not None else None
             connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
             response = connection.getresponse()
