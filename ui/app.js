@@ -131,10 +131,10 @@ function escapeHtml(text) {
 const nextSuggestion = globalThis.HelpieSuggestion.createSuggestionView(
   document,
   () => ({enabled: state.settings.suggest_next === true && !state.chatHidden, thread: state.currentChat}),
-  async ({kind, response_id, note_id, thread}) => {
+  async ({kind, response_id, note_id, thread, card_id, revision}) => {
     try {
       const path = kind === "lesson" ? "/api/note-cards/open" : "/api/recall/reopen";
-      const target = kind === "lesson" ? {response_id} : {note_id, thread};
+      const target = kind === "lesson" ? {response_id, card_id, revision} : {note_id, thread, card_id, revision};
       await api(path, {method:"POST", body:JSON.stringify(target)});
     } catch (_) { toast("Could not open the card."); }
   },
@@ -2248,6 +2248,9 @@ function handleEvent(event) {
       break;
     case "suggestion":
       nextSuggestion.show(event);
+      break;
+    case "card_invalidated":
+      nextSuggestion.invalidate(event);
       break;
     case "state":
       setStatus(event.value, event.detail);

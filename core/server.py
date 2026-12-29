@@ -1276,6 +1276,9 @@ class App:
         return plan.snapshot() if plan else None
 
     def discard_paper_card(self, card_id):
+        card = visual_notes.get_card(card_id)
+        if card:
+            self.bus.push({"type": "card_invalidated", "card_id": card_id, "revision": card["revision"]})
         visual_notes.discard_card(card_id)
         self._ensure_speech_sync()
         with self._speech_schedule_lock:
@@ -1556,15 +1559,34 @@ class App:
             getattr(self, "_card_speech", {}).pop(card["id"], None)
         return False
 
-    def open_response_card(self, response_id):
+    def resolve_live_card(self, thread, card_id, revision):
+        """Resolve a revision only while its conversation is selected."""
+        with self.history._lock:
+            if not thread or thread != self.history.current:
+                return None
+            return history.resolve_card(thread, card_id, revision)
+
+    def open_response_card(self, response_id, *, card_id=None, revision=None):
         """Reuse a live card for this chat, or create one from the retained answer."""
         with self._paper_lock:
             response = self._paper_answers.get(response_id) if isinstance(response_id, str) else None
-            card_id = getattr(self, "_response_cards", {}).get(response_id) if response else None
+            existing_id = getattr(self, "_response_cards", {}).get(response_id) if response else None
         if not response or not response[0] or response[0] != self.history.current:
             return None
         thread, answer = response
+        if card_id is not None or revision is not None:
+            with self._recall_lock, self.history._lock:
+                card = self.resolve_live_card(thread, card_id, revision)
+                if not card or card.get("response_id") != response_id:
+                    return None
+                opened = bool(desktop_shell.request("card-open-" + card["id"]))
+                if opened:
+                    audit.log("Opened a desktop paper card", source="notes")
+                return opened
+        card_id = existing_id
         card = visual_notes.get_card(card_id) if card_id else None
+        if card and card.get("retired"):
+            return None
         if card and card.get("thread") == thread:
             if desktop_shell.request("card-open-" + card_id):
                 audit.log("Opened a desktop paper card", source="notes")
@@ -1593,7 +1615,7 @@ class App:
             remember = body.get("remember_lesson") is True
             card = visual_notes.get_card(body.get("card_id"))
             if remember:
-                if (not self.history.recall_enabled or not card or not card.get("thread")
+                if (not self.history.recall_enabled or not card or card.get("retired") or not card.get("thread")
                         or card["thread"] != self.history.current
                         or (card.get("note_id") or "") != (body.get("id") or "")):
                     raise ValueError("This card cannot be linked to the current chat.")
@@ -1601,6 +1623,8 @@ class App:
                 str(body.get("id", "")), body.get("title", ""), body.get("strokes"),
                 body.get("visual_items"), body.get("body"),
             )
+            if body.get("id"):
+                self._invalidate_note_cards(note["id"])
             if card:
                 visual_notes.bind_card_note(card["id"], body.get("id") or "", note["id"])
             if remember:
@@ -1616,8 +1640,29 @@ class App:
         with self._recall_lock:
             removed = visual_notes.delete_note(note_id)
             if removed:
+                self._invalidate_note_cards(note_id)
                 self.history.forget_note(note_id)
             return removed
+
+    def _invalidate_note_cards(self, note_id):
+        for item in visual_notes.invalidate_note_cards(note_id):
+            card = visual_notes.get_card(item["card_id"])
+            response_id = card.get("response_id") if card else None
+            if response_id:
+                with self._paper_lock:
+                    answer = self._paper_answers.pop(response_id, None)
+                    self._response_cards.pop(response_id, None)
+                    if answer and answer[1] is self._paper_answer:
+                        self._paper_answer, self._paper_thread = None, None
+            self.bus.push({"type": "card_invalidated", **item})
+
+    def _suggestion_card(self, response_id, thread):
+        with self._paper_lock:
+            card_id = getattr(self, "_response_cards", {}).get(response_id)
+        card = visual_notes.get_card(card_id)
+        if not card or not history.resolve_card(thread, card_id, card["revision"]):
+            return None
+        return {"card_id": card_id, "revision": card["revision"]}
 
     def _suggestion_busy(self):
         brain = self.brain
@@ -1645,10 +1690,14 @@ class App:
             if (card.get("thread") != self.history.current or not response
                     or response[0] != card["thread"] or not self.history.recall_enabled):
                 return
+            target = self._suggestion_card(card["response_id"], card["thread"])
+            if not target or target["card_id"] != card["id"]:
+                return
             if self._suggestions.reserve_save(self.cfg.get("suggest_next") is True,
                                                card["turn"], self._suggestion_busy()):
                 self.bus.push({"type": "suggestion", "turn": card["turn"], "thread": card["thread"],
-                               "kind": "saved_note", "response_id": card["response_id"], "note_id": note_id})
+                               "kind": "saved_note", "response_id": card["response_id"], "note_id": note_id,
+                               **target})
 
     def _suggestion_completed(self, thread, turn, response_id, kind, cancel_event, speech_turn=None):
         """Publish an optional action only for the still-current completed turn."""
@@ -1661,9 +1710,12 @@ class App:
                     or thread != self.history.current):
                 return
             busy = self._suggestion_busy()
+            target = self._suggestion_card(response_id, thread)
+            if not target:
+                return
             if self._suggestions.reserve(self.cfg.get("suggest_next") is True, turn, busy):
                 self.bus.push({"type": "suggestion", "turn": turn, "thread": thread,
-                               "kind": kind, "response_id": response_id})
+                               "kind": kind, "response_id": response_id, **target})
 
     def _reply_turn(self, user_text: str, source: str, cancel_event: threading.Event, selection=None) -> str:
         if cancel_event and cancel_event.is_set():
@@ -2569,6 +2621,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/note-cards/"):
                 card = visual_notes.get_card(path.rsplit("/", 1)[-1])
+                if card and card.get("retired"):
+                    card = None
                 self._json({"card": card, "progress": app.card_speech_progress(card["id"]),
                             "teaching_v1": teaching_profile.normalize(getattr(app, "cfg", {}).get("teaching_v1")),
                             "can_remember": bool(app.history.recall_enabled and card.get("thread")
@@ -2915,6 +2969,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not note or note["id"] != note_id:
                         self._json({"error": "This chat's saved lesson is unavailable."}, 404)
                         return
+                    if "card_id" in body or "revision" in body:
+                        card = app.resolve_live_card(thread, body.get("card_id"), body.get("revision"))
+                        if not card or card.get("note_id") != note_id:
+                            self._json({"error": "This card has changed."}, 404)
+                            return
                     if path.endswith("/forget"):
                         app.history.forget_thread_note(thread)
                         audit.log("Forgot a chat lesson link", source="notes")
@@ -2950,7 +3009,13 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     response_id = body.get("response_id")
                     if response_id is not None:
-                        opened = app.open_response_card(response_id)
+                        if ("card_id" in body or "revision" in body) and (
+                                not isinstance(body.get("card_id"), str)
+                                or type(body.get("revision")) is not int):
+                            self._json({"error": "This card has changed."}, 404)
+                            return
+                        opened = app.open_response_card(response_id, card_id=body.get("card_id"),
+                                                        revision=body.get("revision"))
                         if opened is None:
                             self._json({"error": "This answer is unavailable in the current chat."}, 404)
                             return

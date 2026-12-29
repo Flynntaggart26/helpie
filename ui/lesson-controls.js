@@ -25,6 +25,27 @@
     return "Check · " + String(item.check || "");
   }
 
+  function createCardRevisionGuard(now = Date.now) {
+    const cards = new Map();
+    function remember(id, value) {
+      cards.set(id, value);
+      if (cards.size > 128) cards.delete(cards.keys().next().value);
+    }
+    return {
+      accepts(id, revision) {
+        if (typeof id !== "string" || !id || id.length > 80 ||
+            !Number.isSafeInteger(revision) || revision < 1) return false;
+        if (!cards.has(id)) remember(id, {revision, seen: now(), invalid: false});
+        const card = cards.get(id);
+        return !card.invalid && card.revision === revision && now() - card.seen < 3600000;
+      },
+      invalidate(id, revision) {
+        if (typeof id !== "string" || !id || !Number.isSafeInteger(revision)) return;
+        remember(id, {revision, seen: now(), invalid: true});
+      }
+    };
+  }
+
   function mountLessonControls(doc, item, send) {
     const make = (tag, cls, text) => {
       const node = doc.createElement(tag);
@@ -82,7 +103,7 @@
     update(null);
     return {node, update, command};
   }
-  const api = {lessonCommand, mountLessonControls};
+  const api = {lessonCommand, mountLessonControls, createCardRevisionGuard};
   root.HelpieLessonCommand = lessonCommand;
   root.HelpieLessonControls = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

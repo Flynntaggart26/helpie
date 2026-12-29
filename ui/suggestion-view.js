@@ -6,8 +6,12 @@
     return kind === "lesson" ? "Review this step" : kind === "saved_note" ? "Open note" : null;
   }
 
-  function createSuggestionView(doc, getState, onAction, onOff) {
+  function createSuggestionView(doc, getState, onAction, onOff, now = Date.now) {
+    const controls = root.HelpieLessonControls ||
+      (typeof require === "function" ? require("./lesson-controls.js") : null);
+    const revisions = controls.createCardRevisionGuard(now);
     let user = null, reply = null, panel = null, dismissed = false, latestTurn = -1;
+    let offered = null;
     function hide() {
       if (panel) panel.remove();
       panel = null;
@@ -15,13 +19,16 @@
     function clear() {
       hide();
       user = reply = null;
+      offered = null;
       dismissed = false;
     }
     function valid(event) {
       const state = getState();
       return state.enabled === true && !!reply && state.thread === reply.thread
         && event.thread === reply.thread && event.turn === reply.turn
-        && event.response_id === reply.response_id;
+        && event.response_id === reply.response_id &&
+        ((event.card_id == null && event.revision == null) ||
+          revisions.accepts(event.card_id, event.revision));
     }
     function message(event, row) {
       if (event.role === "user") {
@@ -45,6 +52,7 @@
       if (event.kind === "saved_note" && !/^[0-9a-f]{32}$/.test(event.note_id || "")) return;
       if (label && event.kind === "saved_note" && panel && !dismissed) hide();
       if (!label || panel || dismissed) return;
+      offered = event;
       panel = doc.createElement("div");
       panel.className = "next-suggestion";
       function button(text, callback) {
@@ -59,9 +67,10 @@
         if (!valid(event)) { hide(); return; }
         dismissed = true;
         hide();
+        const target = event.card_id == null ? {} : {card_id:event.card_id, revision:event.revision};
         onAction(event.kind === "saved_note"
-          ? {kind:event.kind, response_id:event.response_id, note_id:event.note_id, thread:event.thread}
-          : {kind:event.kind, response_id:event.response_id});
+          ? {kind:event.kind, response_id:event.response_id, note_id:event.note_id, thread:event.thread, ...target}
+          : {kind:event.kind, response_id:event.response_id, ...target});
       });
       button("Dismiss", () => { dismissed = true; hide(); });
       button("Turn off", () => {
@@ -72,7 +81,14 @@
       });
       reply.row.appendChild(panel);
     }
-    return {message, show, clear};
+    function invalidate(event) {
+      revisions.invalidate(event.card_id, event.revision);
+      if (offered?.card_id === event.card_id) {
+        hide();
+        offered = null;
+      }
+    }
+    return {message, show, clear, invalidate};
   }
   const exports = {suggestion, createSuggestionView};
   if (typeof module !== "undefined" && module.exports) module.exports = exports;

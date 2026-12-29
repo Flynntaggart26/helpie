@@ -96,7 +96,7 @@ def create_card(title: str, body: str, visual_items: object = None,
     marks = _normalize_strokes([] if strokes is None else strokes)
     if not body.strip() and not items and not marks:
         raise ValueError("A paper card needs text or a drawing.")
-    card = {"id": uuid.uuid4().hex, "title": title.strip(), "body": body,
+    card = {"id": uuid.uuid4().hex, "revision": 1, "title": title.strip(), "body": body,
             "visual_items": items, "strokes": marks}
     if isinstance(thread, str) and thread:
         card["thread"] = thread
@@ -131,6 +131,20 @@ def get_card(card_id: str) -> dict | None:
 def discard_card(card_id: str) -> None:
     with _card_lock:
         _cards.pop(card_id, None)
+
+
+def invalidate_note_cards(note_id: str) -> list[dict]:
+    """Retire snapshots of an edited or deleted note without changing open editors."""
+    if not isinstance(note_id, str) or not _ID_RE.fullmatch(note_id):
+        return []
+    with _card_lock:
+        invalidated = []
+        for _, card in _cards.values():
+            if card.get("note_id") == note_id and not card.get("retired"):
+                card["retired"] = True
+                invalidated.append({"card_id": card["id"], "revision": card["revision"]})
+                card["revision"] += 1
+        return invalidated
 
 
 def bind_card_note(card_id: str, previous_id: str, note_id: str) -> None:

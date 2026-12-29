@@ -21,6 +21,18 @@ MAX_CHATS = 60
 MAX_MESSAGES = 400
 
 
+def resolve_card(thread: str, card_id: str, revision: int) -> dict | None:
+    """Resolve only the live, unmodified snapshot belonging to this conversation."""
+    import visual_notes
+
+    if not isinstance(thread, str) or not thread or type(revision) is not int or revision < 1:
+        return None
+    card = visual_notes.get_card(card_id)
+    if not card or card.get("retired") or card.get("thread") != thread or card.get("revision") != revision:
+        return None
+    return dict(card)
+
+
 def _now() -> str:
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M")
 
