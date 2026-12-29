@@ -20,6 +20,8 @@ _lesson_data = contextvars.ContextVar("helpie_lesson_data", default="")
 _thread_history = contextvars.ContextVar("helpie_thread_history", default=None)
 
 _ollama_lock = threading.Lock()
+# Settings changes and the final launch decision share this lock.
+ollama_authority_lock = threading.RLock()
 _ollama_process = None
 _OLLAMA_START_TIMEOUT = 10.0
 
@@ -55,7 +57,7 @@ def _ollama_executable() -> Path | None:
     return None
 
 
-def ensure_local(url: str, enabled: bool) -> str:
+def ensure_local(url: str, enabled: bool, *, authorized=None) -> str:
     """Start the installed local service only with explicit permission."""
     global _ollama_process
     if enabled is not True:
@@ -64,6 +66,9 @@ def ensure_local(url: str, enabled: bool) -> str:
             r"http://(?:127\.0\.0\.1|localhost):11434/?", url, re.IGNORECASE):
         return "remote"
     with _ollama_lock:
+        with ollama_authority_lock:
+            if authorized is not None and not authorized():
+                return "disabled"
         if _ollama_ready():
             return "ready"
         if _ollama_process is not None and _ollama_process.poll() is not None:
@@ -72,15 +77,18 @@ def ensure_local(url: str, enabled: bool) -> str:
             executable = _ollama_executable()
             if executable is None:
                 return "not_installed"
-            try:
-                env = dict(os.environ, OLLAMA_HOST="127.0.0.1:11434")
-                _ollama_process = subprocess.Popen(
-                    [str(executable), "serve"], shell=False, env=env,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            except OSError:
-                return "retry"
+            with ollama_authority_lock:
+                if authorized is not None and not authorized():
+                    return "disabled"
+                try:
+                    env = dict(os.environ, OLLAMA_HOST="127.0.0.1:11434")
+                    _ollama_process = subprocess.Popen(
+                        [str(executable), "serve"], shell=False, env=env,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                except OSError:
+                    return "retry"
         deadline = time.monotonic() + _OLLAMA_START_TIMEOUT
         while time.monotonic() < deadline:
             if _ollama_ready():

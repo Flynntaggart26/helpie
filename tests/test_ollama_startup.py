@@ -82,3 +82,37 @@ class OllamaStartupTests(unittest.TestCase):
              patch.object(llm, "_ollama_executable", return_value=Path(self.temp.name) / "ollama.exe"), \
              patch.object(llm.subprocess, "Popen", side_effect=OSError):
             self.assertEqual(llm.ensure_local("http://localhost:11434", True), "retry")
+
+    def test_revocation_while_waiting_for_launch_lock_prevents_start(self):
+        allowed = True
+        entered = threading.Event()
+
+        def attempt():
+            entered.set()
+            return llm.ensure_local("http://localhost:11434", True, authorized=lambda: allowed)
+
+        with patch.object(llm, "_ollama_ready", return_value=False), \
+             patch.object(llm, "_ollama_executable", return_value=Path(self.temp.name) / "ollama.exe"), \
+             patch.object(llm.subprocess, "Popen") as launch, ThreadPoolExecutor(max_workers=1) as pool:
+            with llm._ollama_lock:
+                future = pool.submit(attempt)
+                self.assertTrue(entered.wait(2))
+                allowed = False
+            self.assertEqual(future.result(timeout=2), "disabled")
+            launch.assert_not_called()
+
+    def test_revocation_during_executable_lookup_prevents_start(self):
+        allowed = True
+
+        def locate():
+            nonlocal allowed
+            with llm.ollama_authority_lock:
+                allowed = False
+            return Path(self.temp.name) / "ollama.exe"
+
+        with patch.object(llm, "_ollama_ready", return_value=False), \
+             patch.object(llm, "_ollama_executable", side_effect=locate), \
+             patch.object(llm.subprocess, "Popen") as launch:
+            self.assertEqual(llm.ensure_local("http://localhost:11434", True,
+                                             authorized=lambda: allowed), "disabled")
+            launch.assert_not_called()

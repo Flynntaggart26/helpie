@@ -744,10 +744,22 @@ class App:
             with self._ollama_status_lock:
                 if generation != self._ollama_generation or self._closing:
                     return
+            def authorized():
+                with self._ollama_status_lock:
+                    return (generation == self._ollama_generation and not self._closing
+                            and self.cfg.get("provider") == "ollama"
+                            and self.cfg.get("ollama_auto_start") is True
+                            and self.cfg.get("ollama_url") == url)
             try:
-                status = llm.ensure_local(url, True)
+                status = llm.ensure_local(url, True, authorized=authorized)
             except Exception:
                 status = "retry"
+            if status == "disabled":
+                audit.log("Skipped automatic Ollama startup", source="settings")
+            elif status == "ready":
+                audit.log("Automatic Ollama startup ready", source="settings")
+            else:
+                audit.log("Automatic Ollama startup failed", ok=False, source="settings")
             with self._ollama_status_lock:
                 if generation == self._ollama_generation:
                     self._ollama_status = status
@@ -2018,6 +2030,11 @@ class App:
 
     def update_settings(self, patch: dict, *, broadcast: bool = True,
                         clear_credential: str = "") -> dict:
+        with llm.ollama_authority_lock:
+            return self._update_settings(patch, broadcast=broadcast, clear_credential=clear_credential)
+
+    def _update_settings(self, patch: dict, *, broadcast: bool = True,
+                         clear_credential: str = "") -> dict:
         if clear_credential and clear_credential not in REMOVABLE_CREDENTIALS:
             raise ValueError("Unknown credential")
         previous_cfg = dict(self.cfg)
@@ -2161,7 +2178,8 @@ class App:
 
     # -- lifecycle ------------------------------------------------------- #
     def shutdown(self) -> None:
-        self._closing = True
+        with llm.ollama_authority_lock:
+            self._closing = True
         viewport_guard.stop()
         self.scribble.cancel()
         self.cancel_voice()
