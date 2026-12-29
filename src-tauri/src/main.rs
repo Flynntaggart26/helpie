@@ -665,7 +665,7 @@ fn show_voice_close(app: &AppHandle, port: u16) {
     let scale = monitor.scale_factor();
     let size = (36.0 * scale).round() as u32;
     let position = monitor.position();
-    let toolbar_width = (308.0 * scale).round() as u32;
+    let toolbar_width = (392.0 * scale).round() as u32;
     let x = position.x + ((monitor.size().width as i32 / 2) + (130.0 * scale).round() as i32)
         .min(monitor.size().width.saturating_sub(toolbar_width) as i32);
     let y = position.y + (24.0 * scale).round() as i32;
@@ -1074,7 +1074,7 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
     }
     if !matches!(
         action.as_str(),
-        "full" | "focus" | "companion" | "desk-chat" | "desk-notes" | "expand-chat" | "hide-chat" | "tiny" | "hide-tiny" | "overlay" | "hide-overlay" | "desktop-action" | "hide-desktop-action" | "quit"
+        "full" | "focus" | "settings" | "companion" | "desk-chat" | "desk-notes" | "expand-chat" | "hide-chat" | "tiny" | "hide-tiny" | "overlay" | "hide-overlay" | "desktop-action" | "hide-desktop-action" | "quit"
     ) {
         let _ = stream
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -1090,6 +1090,13 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
 
     match action.as_str() {
         "full" | "focus" => show_main(app, port, true),
+        "settings" => {
+            show_main(app, port, true);
+            if let Some(window) = app.get_webview_window("main") {
+                let base = base_url(port);
+                let _ = window.eval(&format!(r#"if (location.origin === '{base}' && window.helpieOpenSettings) window.helpieOpenSettings(); else location.replace('{base}/?view=settings');"#));
+            }
+        },
         "companion" => show_companion(app, port),
         "desk-chat" | "desk-notes" => {
             let _guard = DESK_PANEL_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());

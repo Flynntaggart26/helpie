@@ -2091,6 +2091,7 @@ body.voice-close-mode > :not(.voice-close-button):not(.guide-next):not(.desk-tab
 .desk-tab { position: absolute; top: 0; height: 36px; border: 1px solid #527396; border-radius: 10px; background: #101f34; color: white; cursor: pointer; }
 .desk-tab[data-target="desk-chat"] { left: 121px; width: 48px; }
 .desk-tab[data-target="desk-notes"] { left: 173px; width: 78px; }
+.desk-tab[data-target="settings"] { left: 307px; width: 80px; padding: 0; }
 .desktop-tour { left: 255px; width: 48px; }
 .guide-next { position: absolute; top: 0; left: 40px; height: 36px; background: #101f34; color: white; border: 1px solid #527396; border-radius: 10px; cursor: pointer; }
 .voice-close-button {

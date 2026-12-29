@@ -11,6 +11,34 @@ from ptt_shortcut import PushToTalkGate
 
 
 class PushToTalkGateTests(unittest.TestCase):
+    def test_ctrl_h_tap_only_opens(self):
+        gate = PushToTalkGate(hold_h=True)
+        gate.event("left ctrl", "down")
+        self.assertFalse(gate.event("h", "down"))
+        self.assertFalse(gate.event("h", "up"))
+        gate.set_ready(True)
+        self.assertEqual(gate.actions.get_nowait()[0], "summon")
+        self.assertTrue(gate.actions.empty())
+
+    def test_ctrl_h_hold_waits_for_companion_and_stops_on_release(self):
+        for key in ("ctrl", "h"):
+            gate = PushToTalkGate(hold_h=True)
+            gate.event("ctrl", "down")
+            gate.event("h", "down")
+            gate.event("h", "down")
+            self.assertEqual(gate.actions.get_nowait()[0], "summon")
+            gate.h_since -= .5
+            gate.set_ready(False)
+            self.assertTrue(gate.actions.empty())
+            gate.set_ready(True)
+            gate.set_ready(True)
+            action, token = gate.actions.get_nowait()
+            self.assertEqual(action, "start")
+            gate.event(key, "up")
+            self.assertFalse(gate.current(token))
+            self.assertEqual(gate.actions.get_nowait()[0], "stop")
+            self.assertTrue(gate.actions.empty())
+
     def test_shortcut_requires_active_companion(self):
         gate = PushToTalkGate()
         self.assertTrue(gate.event("space", "down"))

@@ -196,7 +196,10 @@ def main() -> None:
     # Global hotkey: summon the desktop companion without opening full chat.
     from ptt_shortcut import PushToTalkGate
 
-    push_to_talk_gate = PushToTalkGate()
+    hotkey_combo = app.cfg.get("hotkey", "ctrl+h")
+    hold_h = (hotkey_combo == "ctrl+h" and shell.available()
+              and os.environ.get("HELPIE_NO_VOICE") != "1")
+    push_to_talk_gate = PushToTalkGate(hold_h=hold_h)
 
     def hotkey() -> None:
         if shell.available():
@@ -209,16 +212,12 @@ def main() -> None:
     def watch_talk_availability() -> None:
         while not app._closing:
             try:
-                user32 = ctypes.windll.user32
-                toolbar = user32.FindWindowW(None, "Close Helpie companion")
-                ready = bool(toolbar and user32.IsWindowVisible(toolbar))
-                if ready:
-                    status = shell.live_capture_status(timeout=.15)
-                    ready = bool(status and status.get("companion_active"))
+                status = shell.live_capture_status(timeout=.3)
+                ready = bool(status and status.get('companion_active'))
                 push_to_talk_gate.set_ready(ready)
             except Exception:
                 push_to_talk_gate.set_ready(False)
-            time.sleep(.3)
+            time.sleep(.06 if push_to_talk_gate.h_since is not None else .3)
 
     def run_talk_actions() -> None:
         while not app._closing:
@@ -226,7 +225,9 @@ def main() -> None:
                 action, token = push_to_talk_gate.actions.get(timeout=.3)
             except queue.Empty:
                 continue
-            if action == "start" and push_to_talk_gate.current(token):
+            if action == "summon":
+                threading.Thread(target=hotkey, daemon=True).start()
+            elif action == "start" and push_to_talk_gate.current(token):
                 try:
                     status = shell.live_capture_status(timeout=.15)
                 except Exception:
@@ -241,11 +242,11 @@ def main() -> None:
             raise ImportError("Hotkeys disabled for this run")
         import keyboard
 
-        hotkey_combo = app.cfg.get("hotkey", "ctrl+h")
         def summon_async() -> None:
             threading.Thread(target=hotkey, daemon=True).start()
 
-        keyboard.add_hotkey(hotkey_combo, summon_async, suppress=True, trigger_on_release=True)
+        if not hold_h:
+            keyboard.add_hotkey(hotkey_combo, summon_async, suppress=True, trigger_on_release=True)
         if shell.available():
             ctrl_down = False
             tap_started = last_tap = -1.0

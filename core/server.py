@@ -3078,7 +3078,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 import shell
 
-                if target in {"full", "tiny", "hide-tiny", "desk-chat", "desk-notes", "expand-chat", "hide-chat"}:
+                if target in {"full", "settings", "tiny", "hide-tiny", "desk-chat", "desk-notes", "expand-chat", "hide-chat"}:
                     audit.log("Requested Helpie window", target, source="desktop")
                     self._json({"ok": shell.request(target)})
                 else:

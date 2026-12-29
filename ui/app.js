@@ -219,7 +219,7 @@ function setView(view) {
   });
   if (view !== "tiny") stopTinyDashboard();
   const titles = {
-    chat: ["Chat", "Press Ctrl + H to open Helpie. Hold Ctrl + Alt + Space to talk. Release any key in the shortcut to send."],
+    chat: ["Chat", "Tap Ctrl + H to open Helpie. Hold Ctrl + H or Ctrl + Alt + Space to talk. Release to send."],
     notes: ["Notes", "Everything you asked Helpie to remember"],
     reminders: ["Reminders", "Timers that survive a restart"],
     routines: ["Routines", "Saved sequences of commands"],
@@ -3771,7 +3771,9 @@ async function pollOverlayState() {
   const overlayRoot = document.querySelector(".overlay-root");
   if (monitor.primary) overlayRoot?.classList.add("overlay-primary");
   try {
+    let lastPointer = "", idleFrames = 0;
     while (document.querySelector(".overlay-root") && window.helpieOverlayActive) {
+      let delay = 20;
       try {
         const data = await api("/api/overlay/state");
         const state = data.state || "idle";
@@ -3801,6 +3803,11 @@ async function pollOverlayState() {
           x: monitor.left + monitor.width / 2, y: monitor.top + monitor.height * .12,
         } : null);
         updateOverlayScribble(overlayRoot, data.pointer_echo?.scribble, monitor);
+        const sample = [point?.x, point?.y, point?.click_id].join("/");
+        idleFrames = state === "idle" && sample === lastPointer && !data.visual_annotations?.items?.length
+          ? idleFrames + 1 : 0;
+        lastPointer = sample;
+        if (idleFrames > 12) delay = 80;
         const inMonitor = point && monitor.width > 0 && monitor.height > 0
           && point.x >= monitor.left && point.x < monitor.left + monitor.width
           && point.y >= monitor.top && point.y < monitor.top + monitor.height;
@@ -3838,7 +3845,7 @@ async function pollOverlayState() {
       } catch (e) {
         // Backend may not be ready yet; retry on the next tick.
       }
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, delay));
     }
   } finally {
     window.helpieOverlayPolling = false;
@@ -3956,7 +3963,7 @@ async function boot() {
       catch (_) { button.disabled = false; button.title = "Could not close Helpie. Try again."; }
     });
     document.body.appendChild(button);
-    for (const [target, label] of [["desk-chat", "Chat"], ["desk-notes", "Notebook"]]) {
+    for (const [target, label] of [["desk-chat", "Chat"], ["desk-notes", "Notebook"], ["settings", "Settings"]]) {
       const tab = document.createElement("button");
       tab.className = "desk-tab";
       tab.textContent = label;
@@ -4029,6 +4036,7 @@ async function boot() {
     }
   }
   bind();
+  window.helpieOpenSettings = () => setView("settings");
   renderCommands();
   try {
     const data = await api("/api/init");
