@@ -3142,7 +3142,12 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self._json({"error": "Desktop task is no longer active."}, 409)
                 return
-            app.clear_visual_annotations()
+            # The stop signal has already been set. A display cleanup failure
+            # must not prevent the caller from receiving its acknowledgement.
+            try:
+                app.clear_visual_annotations()
+            except Exception:
+                pass
             self._json(status)
             return
         if path == "/api/desktop/status":

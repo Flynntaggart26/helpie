@@ -156,7 +156,7 @@ class ActionUncertain(RuntimeError):
     """The provider may have acted before returning an error."""
 
 
-def _plan_field(hwnd: int, name: str, value: str, stop: threading.Event, timeout=INSPECT_TIMEOUT):
+def _plan_field(hwnd: int, name: str, value: str | None, stop: threading.Event, timeout=INSPECT_TIMEOUT):
     """Read one exact, focused, editable document field on its COM worker."""
     def read(uia, automation, root, cancelled):
         focused = automation.GetFocusedElement()
@@ -174,7 +174,10 @@ def _plan_field(hwnd: int, name: str, value: str, stop: threading.Event, timeout
             uia.IUIAutomationValuePattern)
         if cancelled.is_set() or pattern.CurrentIsReadOnly:
             raise ValueError("The document field changed.")
-        if pattern.CurrentValue != value:
+        observed = pattern.CurrentValue
+        if value is None:
+            return identity, observed if isinstance(observed, str) else None
+        if observed != value:
             return None
         return identity
     return _run_uia(hwnd, read, stop, timeout=timeout)
@@ -255,6 +258,22 @@ class DesktopPlanAdapter:
                 raise ValueError("Window changed.")
             return perform_control(window[0], identity, step.argument("text"), valid_window, stop)
         raise ValueError("Unsupported desktop step.")
+
+    def read_result(self, step, snapshot, deadline, stop):
+        """Read the same focused field without exposing its contents to audit."""
+        window, identity = snapshot
+        if (stop.is_set() or self._window(window[2]) != window
+                or _foreground_window() != window[0]):
+            return None
+        timeout = min(INSPECT_TIMEOUT, max(0, deadline - time.monotonic()))
+        if timeout <= 0:
+            return None
+        field = _plan_field(window[0], step.argument("field"), None, stop, timeout=timeout)
+        if not field or field[0] != identity or stop.is_set():
+            return None
+        if self._window(window[2]) != window or _foreground_window() != window[0]:
+            return None
+        return field[1]
 
     def verify(self, step, snapshot, result, deadline=None, stop=None):
         if step.name == "open_app":

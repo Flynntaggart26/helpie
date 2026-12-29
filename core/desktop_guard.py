@@ -13,6 +13,11 @@ POLL_SECONDS = 0.05
 ESCAPE_POLL_SECONDS = 0.02
 
 
+def verify_result(expected: str, observed: str | None) -> bool:
+    """An unreadable or different field can never confirm the approved draft."""
+    return isinstance(expected, str) and isinstance(observed, str) and expected == observed
+
+
 class _DeadlineStop:
     """Keep the handoff deadline effective inside a slow automation provider."""
     def __init__(self, stop, deadline):
@@ -218,9 +223,17 @@ class DesktopTaskRunner:
                 action_stop = _DeadlineStop(stop, handoff_deadline) if handoff_deadline is not None else stop
                 result = self._adapter.execute(step, current, action_stop)
                 deadline = time.monotonic() + VERIFY_SECONDS
+                with self._lock:
+                    if not stop.is_set():
+                        self._status.update(message="Verifying the result.")
                 verified = False
                 while not self._check_escape(task_id, stop) and time.monotonic() < deadline:
-                    if self._adapter.verify(step, current, result, deadline, stop):
+                    if step.name == "draft_text" and hasattr(self._adapter, "read_result"):
+                        observed = self._adapter.read_result(step, current, deadline, stop)
+                        matched = verify_result(step.argument("text"), observed)
+                    else:
+                        matched = self._adapter.verify(step, current, result, deadline, stop)
+                    if matched:
                         verified = time.monotonic() <= deadline
                         break
                     stop.wait(min(POLL_SECONDS, max(0, deadline - time.monotonic())))
