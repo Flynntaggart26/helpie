@@ -14,9 +14,10 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import requests
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 _lesson_data = contextvars.ContextVar("helpie_lesson_data", default="")
 _thread_history = contextvars.ContextVar("helpie_thread_history", default=None)
@@ -32,21 +33,62 @@ class StreamInterrupted(Exception):
 
 def _stream_lines(response, cancel):
     decoder = codecs.getincrementaldecoder("utf-8")()
-    pending = ""
-    # A small read size also delivers promptly from non-chunked HTTP servers.
-    for chunk in response.iter_content(chunk_size=1):
+    pending = []
+    size = 0
+    read1 = getattr(getattr(response, "raw", None), "read1", None)
+
+    def chunks():
+        if callable(read1):
+            # read1 returns available data without waiting for a full buffer.
+            while not cancel.is_set():
+                chunk = read1(4096, decode_content=True)
+                if not chunk:
+                    break
+                yield chunk
+        else:
+            yield from response.iter_content(chunk_size=4096)
+
+    for chunk in chunks():
         if cancel.is_set():
             return
-        pending += decoder.decode(chunk)
-        if len(pending) > 1_048_576:
-            raise StreamInterrupted()
-        while "\n" in pending:
-            line, pending = pending.split("\n", 1)
-            yield line.rstrip("\r")
+        lines = decoder.decode(chunk).split("\n")
+        for index, fragment in enumerate(lines):
+            pending.append(fragment)
+            size += len(fragment)
+            if size > 1_048_576:
+                raise StreamInterrupted()
+            if index < len(lines) - 1:
+                yield "".join(pending).rstrip("\r")
+                pending, size = [], 0
     if not cancel.is_set():
-        pending += decoder.decode(b"", final=True)
+        pending.append(decoder.decode(b"", final=True))
         if pending:
-            yield pending.rstrip("\r")
+            line = "".join(pending).rstrip("\r")
+            if line:
+                yield line
+
+
+def _unsupported_stream_error(response, cancel) -> bool:
+    """Recognize explicit stream rejection in a bounded HTTP 400 body."""
+    body = bytearray()
+    for chunk in response.iter_content(chunk_size=1024):
+        if cancel.is_set() or len(body) + len(chunk) > 8192:
+            return False
+        body.extend(chunk)
+    try:
+        error = json.loads(body).get("error", {})
+        if isinstance(error, str):
+            message = error
+        elif isinstance(error, dict):
+            if error.get("param") == "stream" and error.get("code") in {"unsupported_parameter", "unsupported"}:
+                return True
+            message = error.get("message", "")
+        else:
+            return False
+        return (isinstance(message, str) and bool(re.search(r"\bstream(?:ing)?\b", message, re.I))
+                and bool(re.search(r"unsupported|not supported|does not support|doesn't support|not implemented|not available", message, re.I)))
+    except (ValueError, AttributeError, TypeError):
+        return False
 
 _ollama_lock = threading.Lock()
 # Settings changes and the final launch decision share this lock.
@@ -444,7 +486,7 @@ class Brain:
         finally:
             _lesson_data.reset(token)
 
-    def stream_text(self, text: str, cancel: threading.Event):
+    def stream_text(self, text: str, cancel: threading.Event) -> Iterator[str]:
         """Yield plain chat text. Commit history only after a complete stream."""
         if cancel.is_set():
             return
@@ -470,7 +512,8 @@ class Brain:
         try:
             response = requests.post(base + ("/api/chat" if ollama else "/chat/completions"),
                                      headers=headers, json=payload, stream=True, timeout=(5, 240 if ollama else 45))
-            if response.status_code in {400, 404, 405, 415, 501}:
+            if response.status_code in {404, 405, 415, 501} or (
+                    response.status_code == 400 and _unsupported_stream_error(response, cancel)):
                 raise StreamUnavailable()
             if response.status_code != 200:
                 raise StreamInterrupted()
@@ -511,7 +554,7 @@ class Brain:
                     del history[:-12]
         except (StreamUnavailable, StreamInterrupted):
             raise
-        except (requests.RequestException, ValueError, TypeError, AttributeError, UnicodeError) as exc:
+        except (requests.RequestException, Urllib3HTTPError, OSError, ValueError, TypeError, AttributeError, UnicodeError) as exc:
             if not cancel.is_set():
                 raise StreamInterrupted() from exc
         finally:

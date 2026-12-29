@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import os
 import tempfile
 import threading
 import unittest
@@ -17,14 +18,42 @@ class StreamTests(unittest.TestCase):
         local.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=local)
         self.addCleanup(self.temp.cleanup)
+        environment = patch.dict(os.environ, {'HELPIE_DATA_DIR': self.temp.name,
+                                             'TEMP': self.temp.name, 'TMP': self.temp.name})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.cancel = threading.Event()
         self.llm = Brain(provider='openai')
         self.llm.openai_url = 'http://localhost:1234/v1'
 
     def response(self, chunks):
         response = Mock(status_code=200)
+        response.raw = None
         response.iter_content.return_value = iter(chunks)
         return response
+
+    def test_buffered_reader_yields_first_line_without_reading_ahead(self):
+        from llm import _stream_lines
+        raw = Mock()
+        raw.read1.side_effect = [b'first\n'] + [b'x' * 4096] * 64 + [b'\xc3', b'\xa7\n', b'']
+        response = Mock(raw=raw)
+        lines = _stream_lines(response, self.cancel)
+        self.assertEqual(next(lines), 'first')
+        self.assertEqual(raw.read1.call_count, 1)
+        self.assertEqual(next(lines), 'x' * (4096 * 64) + 'ç')
+        self.assertEqual(list(lines), [])
+        response.iter_content.assert_not_called()
+
+    @patch('llm.requests.post')
+    def test_buffered_reader_failure_is_interrupted(self, post):
+        from llm import StreamInterrupted
+        response = self.response([])
+        response.raw = Mock()
+        response.raw.read1.side_effect = OSError('synthetic read failure')
+        post.return_value = response
+        with self.assertRaises(StreamInterrupted):
+            list(self.llm.stream_text('hello', self.cancel))
+        post.assert_called_once()
 
     @patch('llm.requests.post')
     def test_latency_stream(self, post):
@@ -117,6 +146,33 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(visible, [])
         self.assertEqual(post.call_count, 2)
         self.assertEqual(len(routed.llm.history), 2)
+
+    @patch('llm.requests.post')
+    def test_generic_bad_request_does_not_retry(self, post):
+        import brain
+        with patch.object(brain.memory, 'as_prompt', return_value=''):
+            routed = brain.Brain({'provider':'openai', 'openai_url':'http://localhost:1234/v1'})
+        response = self.response([b'{"error":{"message":"Invalid message payload"}}'])
+        response.status_code = 400
+        post.return_value = response
+        result = routed.handle('Tell me about clouds', cancel_event=self.cancel, stream_callback=lambda _: None)
+        self.assertIn('connection ended', result)
+        post.assert_called_once()
+        self.assertEqual(routed.llm.history, [])
+
+    @patch('llm.requests.post')
+    def test_explicit_unsupported_stream_400_allows_classic(self, post):
+        import brain
+        with patch.object(brain.memory, 'as_prompt', return_value=''):
+            routed = brain.Brain({'provider':'openai', 'openai_url':'http://localhost:1234/v1'})
+        unsupported = self.response([b'{"error":{"message":"Streaming is not supported"}}'])
+        unsupported.status_code = 400
+        classic = Mock(status_code=200)
+        classic.json.return_value = {'choices':[{'message':{'content':'Classic answer.'}}]}
+        post.side_effect = [unsupported, classic]
+        result = routed.handle('Tell me about clouds', cancel_event=self.cancel, stream_callback=lambda _: None)
+        self.assertEqual(result, 'Classic answer.')
+        self.assertEqual(post.call_count, 2)
 
 
 if __name__ == '__main__':
