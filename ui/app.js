@@ -3874,6 +3874,27 @@ async function stopOverlay() {
   }
 }
 
+function installSettingsNavigation() {
+  window.helpieOpenSettings = () => {
+    window.helpieSettingsPending = !window.helpieSettingsInitialized;
+    if (state.view !== "settings") setView("settings");
+  };
+}
+
+function finishInitialNavigation() {
+  const params = new URLSearchParams(location.search);
+  if (window.helpieSettingsPending) {
+    window.helpieOpenSettings();
+  } else {
+    const requested = params.get("view");
+    if (requested && document.getElementById("view-" + requested)) setView(requested);
+    const page = params.get("page");
+    if (page && SETTINGS_PAGES[page]) setSettingsPage(page);
+  }
+  window.helpieSettingsPending = false;
+  window.helpieSettingsInitialized = true;
+}
+
 async function boot() {
   const view = new URLSearchParams(location.search).get("view");
   if (view === "note-card") {
@@ -4044,7 +4065,7 @@ async function boot() {
     }
   }
   bind();
-  window.helpieOpenSettings = () => setView("settings");
+  installSettingsNavigation();
   renderCommands();
   try {
     const data = await api("/api/init");
@@ -4068,15 +4089,10 @@ async function boot() {
     if (data.chat && data.chat.messages && data.chat.messages.length) {
       showChat(data.chat);
     }
-    const requested = new URLSearchParams(location.search).get("view");
-    if (requested && document.getElementById("view-" + requested)) {
-      setView(requested);
-    }
-    const requestedPage = new URLSearchParams(location.search).get("page");
-    if (requestedPage) setSettingsPage(requestedPage);
   } catch (error) {
     toast("Could not connect to Helpie's local server.");
   }
+  finishInitialNavigation();
   poll();
 }
 

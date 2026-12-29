@@ -212,6 +212,10 @@ fn spawn_backend(port: u16, control_port: u16, control_token: &str) -> Option<Ch
 //  Windows
 // --------------------------------------------------------------------------- //
 fn show_main(app: &AppHandle, port: u16, force: bool) {
+    show_main_at(app, port, force, false);
+}
+
+fn show_main_at(app: &AppHandle, port: u16, force: bool, settings: bool) {
     if !force && !START_HIDDEN.load(Ordering::Relaxed) {
         show_companion(app, port);
         return;
@@ -221,7 +225,11 @@ fn show_main(app: &AppHandle, port: u16, force: bool) {
         return;
     };
     let current = window.url().map(|url| url.to_string()).unwrap_or_default();
-    if !current.starts_with(&base) {
+    if settings {
+        // A splash or a still-loading page may not have installed its handler.
+        // Preserve the request until boot completes without reloading a live view.
+        let _ = window.eval(&format!(r#"if (location.origin === '{base}') {{ window.helpieSettingsPending = true; if (window.helpieOpenSettings) window.helpieOpenSettings(); }} else location.replace('{base}/?view=settings');"#));
+    } else if !current.starts_with(&base) {
         // window.eval is used instead of a Rust navigation call so it also works
         // once the webview is showing a remote (localhost) page.
         let _ = window.eval(&format!("location.replace('{base}/');"));
@@ -1091,11 +1099,7 @@ fn handle_control(app: &AppHandle, port: u16, token: &str, mut stream: TcpStream
     match action.as_str() {
         "full" | "focus" => show_main(app, port, true),
         "settings" => {
-            show_main(app, port, true);
-            if let Some(window) = app.get_webview_window("main") {
-                let base = base_url(port);
-                let _ = window.eval(&format!(r#"if (location.origin === '{base}' && window.helpieOpenSettings) window.helpieOpenSettings(); else location.replace('{base}/?view=settings');"#));
-            }
+            show_main_at(app, port, true, true);
         },
         "companion" => show_companion(app, port),
         "desk-chat" | "desk-notes" => {
