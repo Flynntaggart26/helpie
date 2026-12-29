@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from io import BytesIO
+import math
 import time
 
 from PIL import Image
@@ -10,6 +11,29 @@ from PIL import Image
 MAX_PIXELS = 8 * 1024 * 1024
 MAX_FRAME_AGE_MS = 5000
 MAX_TURN_AGE_MS = 90000
+
+
+def map_region(rect: tuple, bounds: tuple, scale: float) -> tuple | None:
+    """Map physical (x, y, width, height) to display-local logical units.
+
+    Bounds use the same origin-and-size convention. Capture metadata elsewhere
+    uses edge coordinates, so callers must convert those bounds first.
+    """
+    if (not isinstance(rect, (tuple, list)) or len(rect) != 4
+            or not isinstance(bounds, (tuple, list)) or len(bounds) != 4
+            or type(scale) not in (int, float)):
+        return None
+    values = (*rect, *bounds, scale)
+    if any(type(v) not in (int, float) or abs(v) > 2**31 or not math.isfinite(v) for v in values):
+        return None
+    x, y, width, height = rect
+    left, top, display_width, display_height = bounds
+    if not (scale > 0 and display_width > 0 and display_height > 0 and width > 0 and height > 0
+            and left <= x and top <= y and x + width <= left + display_width
+            and y + height <= top + display_height):
+        return None
+    result = ((x - left) / scale, (y - top) / scale, width / scale, height / scale)
+    return result if all(math.isfinite(v) for v in result) else None
 
 
 def frame_info(image: bytes, metadata: dict, window, display, *, max_age_ms=MAX_FRAME_AGE_MS):
@@ -22,6 +46,13 @@ def frame_info(image: bytes, metadata: dict, window, display, *, max_age_ms=MAX_
         device, bounds = display
         if len(bounds) != 4 or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
             return None
+        # Native capture reports edges. Normalize to the origin-and-size form
+        # used by the mapping contract before computing the frame geometry.
+        left, top, right, bottom = bounds
+        extent = (left, top, right - left, bottom - top)
+        mapped_display = map_region(extent, extent, 1.0)
+        if mapped_display is None:
+            return None
         captured = int(metadata.get("captured_at_ms", ""))
         age = int(time.time() * 1000) - captured
         if not 0 <= age <= max_age_ms:
@@ -31,7 +62,7 @@ def frame_info(image: bytes, metadata: dict, window, display, *, max_age_ms=MAX_
             if frame.format != "PNG" or w <= 0 or h <= 0 or w * h > MAX_PIXELS:
                 return None
             # Capture is the primary display, possibly uniformly downscaled.
-            dw, dh = bounds[2] - bounds[0], bounds[3] - bounds[1]
+            dw, dh = mapped_display[2:]
             if abs(w * dh - h * dw) > max(dw, dh):
                 return None
         return {"window": list(window), "display": device, "bounds": list(bounds),

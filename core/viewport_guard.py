@@ -192,9 +192,16 @@ def stamp(window, *, begin=False, authorized=None):
                 listener.stop()
                 return None
             _listener, _window, _deadline = listener, window, time.monotonic() + LEASE_SECONDS
-        if not _listener or _window != window or time.monotonic() >= _deadline:
+        if not _listener:
             return None
-        return _listener.rect()
+        viewport = None
+        if _window == window and time.monotonic() < _deadline:
+            viewport = _listener.rect()
+        if viewport is None:
+            # A lost or changed window requires a fresh authorized capture.
+            listener, _listener, _window, _deadline = _listener, None, None, 0.0
+            listener.stop()
+        return viewport
 
 
 def matches(window, expected):

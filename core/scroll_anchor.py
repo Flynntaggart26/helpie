@@ -31,7 +31,9 @@ def make_anchor(png, items):
             lo, hi = patch.getextrema()
             if hi-lo < 32:
                 return None
-            return (w, h, left, right, top, patch.tobytes(), color_patch.tobytes())
+            anchor = (w, h, left, right, top, patch.tobytes(), color_patch.tobytes())
+            # A patch already repeated in the source cannot identify one target.
+            return anchor if scroll_shift(anchor, png) == (0, 0) else None
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
 
