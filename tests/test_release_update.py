@@ -1,18 +1,86 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import os
 import sys
 import tempfile
 import unittest
+import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
 import updater
+import config
+import audit
 
 
 class ReleaseUpdateTests(unittest.TestCase):
+    def isolated_profile(self, stack, profile):
+        for name, value in {"DATA_DIR": profile, "SETTINGS_PATH": profile / "settings.json",
+                            "NOTES_PATH": profile / "notes.md", "PORT_PATH": profile / "port.txt"}.items():
+            stack.enter_context(patch.object(config, name, value))
+        stack.enter_context(patch.object(audit, "LOG_FILE", profile / "audit.jsonl"))
+        stack.enter_context(patch.dict(os.environ, {"GEMINI_API_KEY": "", "HELPIE_API_KEY": ""}))
+
+    def test_clean_profile_round_trip(self):
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            profile = Path(root) / "clean profile with spaces"
+            self.isolated_profile(stack, profile)
+            settings = config.load()
+            self.assertFalse((profile / "settings.json").exists())
+            settings.update(provider="ollama", voice="tr-TR-EmelNeural", language="tr-TR", rate="+10%")
+            config.save(settings)
+            loaded = config.load()
+            for key in ("provider", "voice", "language", "rate"):
+                self.assertEqual(loaded[key], settings[key])
+
+    def test_legacy_profile_migration_and_source_upgrade(self):
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            app = Path(root) / "Helpie app with spaces"
+            profile = app / "data"
+            profile.mkdir(parents=True)
+            self.isolated_profile(stack, profile)
+            # A deterministic test protector exercises migration without using a real credential.
+            protector = Mock()
+            protector.protect.side_effect = lambda value: "test-protected:" + value[::-1]
+            protector.unprotect.side_effect = lambda token: token.removeprefix("test-protected:")[::-1]
+            stack.enter_context(patch.object(config, "dpapi", protector))
+            legacy = {"provider": "openai", "voice": "tr-TR-AhmetNeural", "language": "tr-TR",
+                      "openai_key": "synthetic-test-key", "theme": "light"}
+            (profile / "settings.json").write_text(json.dumps(legacy), encoding="utf-8")
+            (app / "VERSION").write_text("1.16.23", encoding="utf-8")
+            migrated = config.load()
+            config.save(migrated)
+            saved = json.loads((profile / "settings.json").read_text(encoding="utf-8"))
+            self.assertNotIn("openai_key", saved)
+            self.assertIn("openai_key_enc", saved)
+            self.assertEqual(config.load()["openai_key"], legacy["openai_key"])
+
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("release/helpie.py", "# synthetic entry point")
+                bundle.writestr("release/VERSION", "1.16.24")
+                bundle.writestr("release/data/settings.json", '{"theme":"overwritten"}')
+            payload = archive.getvalue()
+            response = Mock(content=payload)
+            url = f"https://github.com/{updater.REPO}/releases/download/v1.16.24/helpie.zip"
+            release = {"available": True, "url": url, "url_sha256": hashlib.sha256(payload).hexdigest()}
+            stack.enter_context(patch.object(updater, "APP_DIR", app))
+            stack.enter_context(patch.object(updater, "packaged", return_value=False))
+            stack.enter_context(patch.object(updater.requests, "get", return_value=response))
+            restart = stack.enter_context(patch.object(updater, "_restart"))
+            self.assertTrue(updater.apply(url, release)["ok"])
+            restart.assert_called_once_with()
+            self.assertEqual((app / "VERSION").read_text(encoding="utf-8"), "1.16.24")
+            loaded = config.load()
+            for key in ("provider", "voice", "language", "theme", "openai_key"):
+                self.assertEqual(loaded[key], legacy[key])
+            self.assertEqual(json.loads((profile / "settings.json").read_text(encoding="utf-8")), saved)
+
     def test_release_record_supplies_exact_asset_digest(self):
         digest = "A" * 64
         name = "Helpie_1.16.24_x64-setup.exe"
