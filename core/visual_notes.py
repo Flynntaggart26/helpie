@@ -135,14 +135,17 @@ def discard_card(card_id: str) -> None:
         _cards.pop(card_id, None)
 
 
-def invalidate_note_cards(note_id: str) -> list[dict]:
+def invalidate_note_cards(note_id: str, response_ids=()) -> list[dict]:
     """Retire snapshots of an edited or deleted note without changing open editors."""
     if not isinstance(note_id, str) or not _ID_RE.fullmatch(note_id):
         return []
     with _card_lock:
+        responses = set(response_ids)
+        responses.update(card["response_id"] for _, card in _cards.values()
+                         if card.get("note_id") == note_id and card.get("response_id"))
         invalidated = []
         for _, card in _cards.values():
-            if card.get("note_id") == note_id and not card.get("retired"):
+            if (card.get("note_id") == note_id or card.get("response_id") in responses) and not card.get("retired"):
                 card["retired"] = True
                 invalidated.append({"card_id": card["id"], "revision": card["revision"]})
                 card["revision"] += 1

@@ -1662,19 +1662,21 @@ class App:
             return removed
 
     def _invalidate_note_cards(self, note_id):
-        invalidated = visual_notes.invalidate_note_cards(note_id)
+        links = getattr(self, "_paper_note_links", {})
         responses = set()
+        if links:
+            with self._paper_lock:
+                responses.update(response_id for response_id, notes in links.items() if note_id in notes)
+        invalidated = visual_notes.invalidate_note_cards(note_id, responses)
         for item in invalidated:
             card = visual_notes.get_card(item["card_id"])
             response_id = card.get("response_id") if card else None
             if response_id:
                 responses.add(response_id)
             self.bus.push({"type": "card_invalidated", **item})
-        if not responses and not getattr(self, "_paper_note_links", {}):
+        if not responses:
             return
         with self._paper_lock:
-            links = getattr(self, "_paper_note_links", {})
-            responses.update(response_id for response_id, notes in links.items() if note_id in notes)
             for response_id in responses:
                 answer = self._paper_answers.pop(response_id, None)
                 self._response_cards.pop(response_id, None)
