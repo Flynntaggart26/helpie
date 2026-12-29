@@ -107,7 +107,7 @@
       ctx.fillText(n.text,x,y);
     }
   }
-  function draw(ctx, scene, w, h, state = null) {
+  function draw(ctx, scene, w, h, state = null, showLegend = true) {
     if (!validDiagram(scene)) return;
     const coord=coordinates(scene,w,h);
     for (const p of scene.shapes) {
@@ -136,7 +136,7 @@
     const layout=fancyLabels(scene,w,h,state,coord);
     if (layout) {
       for (const l of layout) mathDraw(ctx,l.label.text,l.box,l.label.color,l.number);
-      if (layout.some(l=>l.number)) {
+      if (showLegend && layout.some(l=>l.number)) {
         ctx.font='12px "Segoe UI", sans-serif'; ctx.textAlign="left";
         layout.forEach((l,i)=>ctx.fillText(`${l.number}. ${l.label.text}`,8,14+i*16,w-16));
       }
@@ -204,8 +204,12 @@
       y:h*(all.indexOf(v.item)+.02)/all.length,width:w*.96,height:h*.96/all.length}));
   }
   function drawFrame(ctx,f) {
-    ctx.save(); ctx.translate(f.x,f.y); ctx.beginPath(); ctx.rect(0,0,f.width,f.height); ctx.clip();
-    ctx.fillStyle="#fffdf5"; ctx.fillRect(0,0,f.width,f.height); draw(ctx,f.scene,f.width,f.height); ctx.restore();
+    if (!validDiagram(f.scene)) return;
+    const layout=fancyLabels(f.scene,f.width,f.height,null,coordinates(f.scene,f.width,f.height));
+    const entries=layout.filter(l=>l.number).map(l=>({number:l.number,text:l.label.text}));
+    const {drawLegendFrame}=root.HelpieViewScale ||
+      (typeof require === "function" && require("./scene-view.js"));
+    drawLegendFrame(ctx,f,entries,"#fffdf5",()=>draw(ctx,f.scene,f.width,f.height,null,false));
   }
   function svgFrame(f) {
     const inner=svg(f.scene,f.width,f.height);

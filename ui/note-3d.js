@@ -2,7 +2,7 @@
 (function (root) {
   "use strict";
   const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
-  const {viewScale,placeLabels,hitLabel} = root.HelpieViewScale ||
+  const {viewScale,placeLabels,hitLabel,drawLegendFrame} = root.HelpieViewScale ||
     (typeof require === "function" && require("./scene-view.js"));
   const finite = (n, a, b) => typeof n === "number" && Number.isFinite(n) && n >= a && n <= b;
   const vector = (v, a, b) => Array.isArray(v) && v.length === 3 && v.every(n => finite(n, a, b));
@@ -207,10 +207,12 @@
   function drawFrame(ctx, frame) {
     const model = previewModel(frame.scene);
     if (!model) return;
-    ctx.save(); ctx.translate(frame.x,frame.y); ctx.beginPath(); ctx.rect(0,0,frame.width,frame.height); ctx.clip();
-    ctx.fillStyle = "#dbe8ea"; ctx.fillRect(0,0,frame.width,frame.height);
-    draw(ctx,frame.scene,model,frame.scene.camera,frame.width,frame.height,false);
+    ctx.save(); ctx.font='600 12px "Segoe UI", sans-serif';
+    const boxes=labelBoxes(frame.scene,model,frame.scene.camera,frame.width,frame.height,s=>ctx.measureText(s).width);
     ctx.restore();
+    const entries=boxes.filter(b=>b.number).map(b=>({number:b.number,text:b.label.text}));
+    drawLegendFrame(ctx,frame,entries,"#dbe8ea",
+      ()=>draw(ctx,frame.scene,model,frame.scene.camera,frame.width,frame.height,false));
   }
   function svgFrame(frame) {
     const model = previewModel(frame.scene);

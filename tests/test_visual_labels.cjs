@@ -57,3 +57,27 @@ function test_visual_labels() {
   }
 }
 test_visual_labels();
+
+function test_export_legends() {
+  const two=require("../ui/note-2d.js");
+  const scene2={version:1,shapes:[{kind:"line",points:[[0,0],[1,1]],color:"#24465c"}],
+    labels:[{text:"Long diagram label ".repeat(4).trim(),x:.5,y:.5,color:"#24465c"}]};
+  const scene3={version:1,camera:{yaw:0,pitch:0,zoom:1},
+    primitives:[{id:"body",kind:"box",position:[0,0,0],scale:[1,1,1],rotation:[0,0,0],color:"#547f98"}],
+    labels:Array.from({length:16},(_,i)=>({part:"body",text:"Long body label with a lengthy description "+i,position:[0,0,0]}))};
+  function capture() {
+    const texts=[];
+    const ctx=new Proxy({measureText:s=>({width:s.length*7}),fillText:(s,x,y)=>texts.push({s,x,y})},
+      {get:(o,k)=>o[k] || (()=>{})});
+    return {ctx,texts};
+  }
+  for (const [renderer,scene] of [[two,scene2],[three,scene3]]) {
+    const {ctx,texts}=capture();
+    renderer.drawFrame(ctx,{scene,x:0,y:0,width:320,height:180});
+    assert.ok(texts.some(t=>t.s.startsWith("1. ") && t.s.includes(scene.labels[0].text.trim().split(" ")[0]) && t.y>75),
+      "numbered legend must accompany exported labels");
+    for (let i=1;i<=scene.labels.length;i++)
+      assert.ok(texts.some(t=>t.s.startsWith(`${i}. `) && t.y>75),`legend entry ${i} is visible`);
+  }
+}
+test_export_legends();
