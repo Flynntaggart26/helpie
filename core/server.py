@@ -57,6 +57,7 @@ import note_scene
 import viewport_guard
 import windows_file_identity
 from brain import (Brain, SCENE_PROTOCOL, VISUAL_SCHEMA_VERSION, VISUAL_RESPONSE_MARKER,
+                   is_plain_information_request,
                    _parse_visual_response, _sample_graph, current_screen_request, selection_applies)
 from voice import Listener, SentenceQueue, Speaker, WakeWordListener, choose_locale, list_microphones
 
@@ -956,6 +957,7 @@ class App:
         with self._speech_schedule_lock:
             self._close_active_lesson()
             if getattr(self, "_stream_speech_owner", None) is not None:
+                self._stream_speech_ticket = None
                 self.speaker.stop()
                 self._stream_speech_owner = None
             self._speech_turn_id += 1
@@ -978,16 +980,37 @@ class App:
                 if previous:
                     self.speaker.stop()
             pieces = textwrap.wrap(sentence, width=4096) if len(sentence) > 4096 else [sentence]
-            queued = self.speaker.say_segments(pieces, lambda _: None)
+            ticket = getattr(self, "_stream_speech_ticket", None)
+            if ticket is None:
+                ticket = {"pending": 0}
+                self._stream_speech_ticket = ticket
+            self._stream_speech_owner = turn_id
+            ticket["pending"] += len(pieces)
+
+            def finished(_index, _success):
+                with self._speech_schedule_lock:
+                    if getattr(self, "_stream_speech_ticket", None) is not ticket:
+                        return
+                    ticket["pending"] -= 1
+                    if ticket["pending"] <= 0:
+                        self._stream_speech_ticket = None
+                        self._stream_speech_owner = None
+
+            queued = self.speaker.say_segments(pieces, lambda _: None, finished)
             if queued:
-                self._stream_speech_owner = turn_id
                 self._mark_reply_metric("audio")
+            else:
+                ticket["pending"] -= len(pieces)
+                if ticket["pending"] <= 0:
+                    self._stream_speech_ticket = None
+                    self._stream_speech_owner = None
             return queued
 
     def _cancel_stream_speech(self, turn_id):
         with self._speech_schedule_lock:
             if getattr(self, "_stream_speech_owner", None) == turn_id:
                 self._stream_speech_owner = None
+                self._stream_speech_ticket = None
                 self.speaker.stop()
 
     def _close_active_lesson(self):
@@ -1272,6 +1295,7 @@ class App:
         with self._speech_schedule_lock:
             self._speech_turn_id += 1
             self._stream_speech_owner = None
+            self._stream_speech_ticket = None
             self._close_active_lesson()
             with self._speech_sync_lock:
                 plan = self._speech_sync
@@ -1698,6 +1722,7 @@ class App:
         sentence_queue = SentenceQueue()
         spoken_text = ""
         speech_queued = False
+        early_speech = source == "chat" and is_plain_information_request(user_text)
 
         def flush_stream():
             nonlocal stream_seq, stream_pending, stream_timer
@@ -1727,7 +1752,7 @@ class App:
                     return
                 spoken_text += piece
                 for sentence in sentence_queue.feed(speech_turn, piece, False):
-                    if self._queue_stream_sentence(speech_turn, sentence, cancel_event):
+                    if early_speech and self._queue_stream_sentence(speech_turn, sentence, cancel_event):
                         speech_queued = True
                 stream_pending += piece
                 if not stream_seq:

@@ -135,7 +135,7 @@ class StreamTests(unittest.TestCase):
             b'data: {"choices":[{"delta":{"content":"[ACTION]] {\\"name\\":\\"close_app\\",\\"args\\":{\\"app\\":\\"chrome\\"}}"}}]}\n',
             b'data: [DONE]\n'])
         visible = []
-        answer = routed.handle('Tell me about clouds', cancel_event=self.cancel, stream_callback=visible.append)
+        answer = routed.handle('Please close chrome', cancel_event=self.cancel, stream_callback=visible.append)
         self.assertNotIn('[[ACTION]]', ''.join(visible))
         self.assertIn('confirm', answer.lower())
 

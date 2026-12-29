@@ -35,6 +35,19 @@ import updater
 from llm import Brain as LlmBrain, VisionRequestError, StreamUnavailable, StreamInterrupted
 
 _chat_stream = contextvars.ContextVar("helpie_chat_stream", default=None)
+
+
+def is_plain_information_request(text: str) -> bool:
+    """Recognize explicit requests for a spoken explanation without desktop actions."""
+    text = (text or "").strip()
+    if len(text) > 500 or re.search(
+            r"\[\[|\b(?:and then|then|also|open|close|click|type|delete|save|draw|create|"
+            r"launch|switch|run|execute|send|move|write|show|aç|kapat|sil|çiz|çalıştır|sonra|ayrıca)\b", text, re.I):
+        return False
+    return bool(re.fullmatch(
+        r"(?:tell me about|explain|what is|what are|why is|why are|how does|how do)\s+"
+        r"[^\n.!?;]+[?.!]?|[^\n.!?;]+\s+(?:nedir|ne demek|nasıl çalışır)[?.!]?|"
+        r"(?:bana\s+)?[^\n.!?;]+\s+açıkla[?.!]?", text, re.I))
 from dictation import Dictation, REVISION, EXPLICIT_REVISION
 
 # Used by the paper-card route for isolated, declarative model proposals.
@@ -1711,12 +1724,16 @@ class Brain:
         if self.llm.available:
             callback = _chat_stream.get()
             cancel = self._turn_cancel.get()
+            plain_stream = False
             if callback and cancel is not None and not self._in_plan:
                 try:
                     pieces = []
                     pending = ""
                     action = False
-                    for piece in self.llm.stream_text(raw, cancel):
+                    plain_stream = is_plain_information_request(raw)
+                    stream = (self.llm.stream_text(raw, cancel, text_only=True) if plain_stream
+                              else self.llm.stream_text(raw, cancel))
+                    for piece in stream:
                         if cancel.is_set():
                             return ""
                         pieces.append(piece)
@@ -1738,12 +1755,18 @@ class Brain:
                         callback(pending)
                     reply = "".join(pieces).strip()
                 except StreamUnavailable:
+                    plain_stream = False
                     reply = self.llm.chat(raw)
                 except StreamInterrupted:
                     return "The model connection ended before the answer was complete. Please try again."
             else:
                 reply = self.llm.chat(raw)
             if reply:
+                if plain_stream:
+                    # This route cannot propose actions. Keep any already
+                    # published plain prefix as the answer and discard markers.
+                    return (reply.partition("[[")[0].strip() or
+                            "I could not provide a plain-text explanation. Please rephrase your question.")
                 cleaned, action = self._extract_action(reply)
                 if action:
                     if self._in_plan:

@@ -487,14 +487,17 @@ class Brain:
         finally:
             _lesson_data.reset(token)
 
-    def stream_text(self, text: str, cancel: threading.Event) -> Iterator[str]:
+    def stream_text(self, text: str, cancel: threading.Event, *, text_only=False) -> Iterator[str]:
         """Yield plain chat text. Commit history only after a complete stream."""
         if cancel.is_set():
             return
         if not self.available or self.provider not in {"openai", "ollama"}:
             raise StreamUnavailable()
         history = self.history
-        messages = [{"role": "system", "content": self._system()}]
+        system = ("Answer this informational question in concise English plain text. "
+                  "Do not propose actions, tools, or structured data. Never emit [[ markers."
+                  if text_only else self._system())
+        messages = [{"role": "system", "content": system}]
         messages.extend({"role": "user" if m["role"] == "user" else "assistant", "content": m["text"]}
                         for m in history[-11:])
         messages.append({"role": "user", "content": text})

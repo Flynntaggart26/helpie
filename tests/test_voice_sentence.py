@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core"))
 from voice import SentenceQueue
 import server
+import brain
 
 
 class VoiceSentenceTests(unittest.TestCase):
@@ -69,7 +70,7 @@ class VoiceSentenceTests(unittest.TestCase):
                 stream_callback(piece)
             return "3.14 tamam. Next sentence"
         app.brain.handle.side_effect = reply
-        app._reply_turn("Tell me", "chat", threading.Event())
+        app._reply_turn("Tell me about clouds", "chat", threading.Event())
         self.assertEqual([call.args[0] for call in app.speaker.say_segments.call_args_list],
                          [["3.14 tamam."], ["Next sentence"]])
         app.speaker.say.assert_not_called()
@@ -84,8 +85,8 @@ class VoiceSentenceTests(unittest.TestCase):
             return "First. Pending"
         app.brain.handle.side_effect = reply
         self.assertEqual(app._reply_turn("Tell me", "chat", cancel), "")
-        self.assertEqual(app.speaker.say_segments.call_count, 1)
-        app.speaker.stop.assert_called_once()
+        self.assertEqual(app.speaker.say_segments.call_count, 0)
+        app.speaker.stop.assert_not_called()
         app.speaker.say.assert_not_called()
 
     def test_nonstream_and_disabled_voice(self):
@@ -109,8 +110,68 @@ class VoiceSentenceTests(unittest.TestCase):
             return "Please confirm the proposed action."
         app.brain.handle.side_effect = reply
         app._reply_turn("Tell me", "chat", threading.Event())
-        app.speaker.stop.assert_called_once()
+        app.speaker.say_segments.assert_not_called()
+        app.speaker.stop.assert_not_called()
         app.speaker.say.assert_called_once_with("Please confirm the proposed action.")
+
+    def test_completed_stream_does_not_stop_unrelated_speech(self):
+        app = self.make_app()
+        turn = app._begin_speech_turn()
+        self.assertTrue(app._queue_stream_sentence(turn, "First.", threading.Event()))
+        finish = app.speaker.say_segments.call_args.args[2]
+        finish(0, True)
+        app._begin_speech_turn()
+        app.speaker.stop.assert_not_called()
+
+    def test_old_completion_cannot_clear_new_owner(self):
+        app = self.make_app()
+        first = app._begin_speech_turn()
+        app._queue_stream_sentence(first, "First.", threading.Event())
+        finish = app.speaker.say_segments.call_args.args[2]
+        second = app._begin_speech_turn()
+        app._queue_stream_sentence(second, "Second.", threading.Event())
+        finish(0, True)
+        self.assertEqual(app._stream_speech_owner, second)
+
+    def test_action_capable_chat_waits_for_final(self):
+        app = self.make_app()
+        def reply(*args, stream_callback, **kwargs):
+            stream_callback("Ready. ")
+            app.speaker.say_segments.assert_not_called()
+            return "Please confirm the proposed action."
+        app.brain.handle.side_effect = reply
+        app._reply_turn("Please do it", "chat", threading.Event())
+        app.speaker.say.assert_called_once_with("Please confirm the proposed action.")
+
+    def test_information_route_cannot_propose_an_action(self):
+        with patch.object(brain.memory, "as_prompt", return_value=""):
+            routed = brain.Brain({"provider": "openai", "openai_url": "http://localhost:1234/v1"})
+        with patch.object(routed.llm, "stream_text", return_value=iter([
+                "Clouds form. ", '[[ACTION]] {"name":"close_app","args":{"app":"chrome"}}'
+        ])) as stream:
+            visible = []
+            result = routed.handle("Tell me about clouds", cancel_event=threading.Event(),
+                                   stream_callback=visible.append)
+        stream.assert_called_once_with("Tell me about clouds", unittest.mock.ANY, text_only=True)
+        self.assertEqual(result, "Clouds form.")
+        self.assertEqual("".join(visible).strip(), result)
+        self.assertIsNone(routed._model_proposal)
+
+    def test_interrupted_information_stops_early_speech(self):
+        app = self.make_app()
+        def reply(*args, stream_callback, **kwargs):
+            stream_callback("Clouds form. ")
+            app.speaker.say_segments.assert_called_once()
+            return "The model connection ended before the answer was complete. Please try again."
+        app.brain.handle.side_effect = reply
+        app._reply_turn("Tell me about clouds", "chat", threading.Event())
+        app.speaker.stop.assert_called_once()
+        app.speaker.say.assert_called_once()
+
+    def test_information_classifier_excludes_mixed_actions(self):
+        self.assertTrue(brain.is_plain_information_request("Bulutlar nedir?"))
+        self.assertFalse(brain.is_plain_information_request("Explain clouds and then open Chrome"))
+        self.assertFalse(brain.is_plain_information_request("Tell me about clouds. Close Chrome."))
 
     def test_lesson_keeps_playback_driven_segments(self):
         app = self.make_app()
