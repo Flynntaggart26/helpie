@@ -6,6 +6,37 @@ import threading
 import time
 
 
+class DoubleControlTap:
+    """Recognize two short, unmodified Control taps."""
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.down = False
+        self.started = self.last = None
+
+    def event(self, name, kind, modified=False):
+        now = self.clock()
+        if name not in ("ctrl", "left ctrl", "right ctrl"):
+            self.started = self.last = None
+            return False
+        if kind == "down":
+            if not self.down:
+                self.down = True
+                self.started = None if modified else now
+            return False
+        if kind != "up":
+            return False
+        self.down = False
+        if self.started is not None and now - self.started <= .32 and not modified:
+            if self.last is not None and now - self.last <= .45:
+                self.last = self.started = None
+                return True
+            self.last = now
+        else:
+            self.last = None
+        self.started = None
+        return False
+
+
 class PushToTalkGate:
     def __init__(self, hold_h=False):
         self.hold_h = hold_h
@@ -42,6 +73,12 @@ class PushToTalkGate:
     def current(self, token):
         with self.lock:
             return self.ready and self.active is token
+
+    def selection_held(self):
+        with self.lock:
+            return bool(self.ready and self.active is not None and
+                        ((self.h_consumed and {"ctrl", "h"} <= self.keys)
+                         or (self.space_consumed and {"ctrl", "alt", "space"} <= self.keys)))
 
     def event(self, name, kind):
         """Return whether the original key event should pass through."""

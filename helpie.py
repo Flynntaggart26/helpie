@@ -194,12 +194,13 @@ def main() -> None:
     print(f"Helpie running at {url}  (version {updater.current_version()})")
 
     # Global hotkey: summon the desktop companion without opening full chat.
-    from ptt_shortcut import PushToTalkGate
+    from ptt_shortcut import PushToTalkGate, DoubleControlTap
 
     hotkey_combo = app.cfg.get("hotkey", "ctrl+h")
     hold_h = (hotkey_combo == "ctrl+h" and shell.available()
               and os.environ.get("HELPIE_NO_VOICE") != "1")
     push_to_talk_gate = PushToTalkGate(hold_h=hold_h)
+    app._selection_held = push_to_talk_gate.selection_held
 
     def hotkey() -> None:
         if shell.available():
@@ -252,32 +253,12 @@ def main() -> None:
         if not hold_h:
             keyboard.add_hotkey(hotkey_combo, summon_async, suppress=True, trigger_on_release=True)
         if shell.available():
-            ctrl_down = False
-            tap_started = last_tap = -1.0
+            double_control = DoubleControlTap()
 
             def detect_type_shortcut(event) -> None:
-                nonlocal ctrl_down, tap_started, last_tap
-                now = time.monotonic()
-                if event.name not in ("ctrl", "left ctrl", "right ctrl"):
-                    tap_started = last_tap = -1.0
-                elif event.event_type == "down":
-                    if not ctrl_down:
-                        ctrl_down = True
-                        tap_started = now
-                        if any(keyboard.is_pressed(k) for k in ("shift", "alt", "windows")):
-                            tap_started = last_tap = -1.0
-                else:
-                    ctrl_down = False
-                    if tap_started >= 0 and now - tap_started <= .32:
-                        if last_tap >= 0 and now - last_tap <= .45:
-                            threading.Thread(target=shell.request, args=("desk-chat",), daemon=True).start()
-                            last_tap = -1.0
-                        else:
-                            last_tap = now
-                    else:
-                        last_tap = -1.0
-                    tap_started = -1.0
-
+                modified = any(keyboard.is_pressed(k) for k in ("shift", "alt", "windows"))
+                if double_control.event(event.name, event.event_type, modified):
+                    threading.Thread(target=shell.request, args=("desk-chat",), daemon=True).start()
             keyboard.hook(detect_type_shortcut, suppress=False)
         if os.environ.get("HELPIE_NO_VOICE") != "1":
             keyboard.add_hotkey("ctrl+alt+f9", lambda: app.listen_async("dictation"),

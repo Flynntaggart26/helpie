@@ -14,6 +14,11 @@ import server
 
 
 class ScreenScopeTests(unittest.TestCase):
+    def test_embedded_explicit_screen_request(self):
+        self.assertTrue(brain.current_screen_request(
+            "I'm talking about this one on my screen now look at my screen and answer the question please"))
+        self.assertFalse(brain.current_screen_request("Don't look at my screen"))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
         self.addCleanup(self.temp.cleanup)
@@ -49,6 +54,20 @@ class ScreenScopeTests(unittest.TestCase):
         app._turns_lock = threading.Lock()
         app._active_turns = set()
         app.scribble = Mock()
+        app.scribble.has_selection.return_value = False
         app._reply_turn = Mock(return_value="Hello")
         self.assertEqual(app.reply("Hello", source="companion"), "Hello")
         app.scribble.claim.assert_not_called()
+
+    def test_drawn_selection_supplies_context_without_magic_words(self):
+        app = server.App.__new__(server.App)
+        app._turns_lock = threading.Lock()
+        app._active_turns = set()
+        app.scribble = Mock()
+        app.scribble.has_selection.return_value = True
+        selection = {"status": "selected"}
+        app.scribble.claim.return_value = selection
+        app._reply_turn = Mock(return_value="Answer")
+        self.assertEqual(app.reply("Why is the answer 42?", source="companion"), "Answer")
+        self.assertIs(app._reply_turn.call_args.args[3], selection)
+        app.scribble.finish.assert_called_once_with(selection)

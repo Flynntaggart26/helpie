@@ -10,8 +10,8 @@ const end = source.indexOf("\nfunction ", start + 1);
 const update = vm.runInNewContext("(" + source.slice(start, end) + ")");
 
 test("trail uses monitor-local coordinates and fades independently of selection", () => {
-  const line = { setAttribute(k, v) { this[k] = v; } };
-  const svg = { style: {}, setAttribute(k, v) { this[k] = v; }, querySelector() { return line; } };
+  const line = { setAttribute(k, v) { this[k] = v; }, getAttribute(k) { return this[k]; } };
+  const svg = { style: {}, setAttribute(k, v) { this[k] = v; }, getAttribute(k) { return this[k]; }, querySelector() { return line; } };
   const status = {};
   const root = { querySelector(s) { return s.includes("status") ? status : svg; } };
   const monitor = { left: -800, top: 0, width: 800, height: 450 };

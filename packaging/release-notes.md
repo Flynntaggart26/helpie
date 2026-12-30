@@ -25,9 +25,11 @@ also replace the published digest.
 
 ## What changed
 
-- Stream text responses and improve speech synchronization for informational requests.
-- Add optional local Ollama startup and vision model selection.
-- Improve visual notes, 2D and 3D diagrams, screen selection, and desktop action verification.
-- Improve settings access, chat recovery, data persistence, and update verification.
+- Hold Ctrl+H and trace a closed loop to select an area, then ask about it.
+- Keep a closed selection while finishing speech and show capture failures.
+- Send the selected region to the configured vision model for screen questions.
+- Open a desktop paper card for selected-region answers and report failures.
+- Request schematic 2D or 3D drawings based on the vision model description.
+- Open text chat with a double Control tap and refresh pixel-styled buttons.
 
-Real microphone, desktop automation, installer upgrades and model performance still need broader Windows validation.
+Screen capture, speech and model-generated drawings require real desktop validation. Drawing fidelity depends on the configured model.

@@ -12,7 +12,7 @@ from PIL import Image
 import focus_target
 
 MAX_POINTS = 256
-STROKE_SECONDS = 4.0
+STROKE_SECONDS = 10.0
 SELECTION_SECONDS = 30.0
 FADE_SECONDS = 2.0
 _DEICTIC = re.compile(r"\b(?:this|that|selected|outlined|circled)\b|\b(?:bunun|şunun|sunun|bunu|şunu|sunu|seçtiğim|sectigim)\b", re.I)
@@ -166,12 +166,10 @@ class ScribbleSession:
                         self.status = "selected"
                         self.trail_ended = now
             elif chord and self.held and self.status == "selected":
-                # Movement away from the closure starts another stroke. Do
-                # not let that motion claim the first loop or capture again.
-                region = self._selection["region"] if self._selection else None
-                limit = max(24, (region[3] - region[1]) * .65) if region else 0
-                if (not region or not point or not bounds or tuple(bounds) != self.bounds
-                        or window != self.window or math.dist(self.points[0], point) > limit):
+                # Ordinary cursor movement after closing the loop must not
+                # discard the selection while the user finishes speaking.
+                if (not self._selection or not point or not bounds or tuple(bounds) != self.bounds
+                        or window != self.window):
                     self._invalidate(now)
                     self.trail_ended = now
             elif not chord and self.held:
@@ -211,12 +209,17 @@ class ScribbleSession:
                 selected["frame_info"] = info
             else:
                 selected["failed"] = True
+                self.status = "capture_failed"
             self._ready.set()
             return bool(crop and info)
 
     def valid(self, generation):
         with self.lock:
             return bool(self._fresh() and self.generation == generation)
+
+    def has_selection(self):
+        with self.lock:
+            return bool(self._fresh())
 
     def claim(self):
         with self.lock:

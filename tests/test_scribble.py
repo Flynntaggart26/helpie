@@ -49,12 +49,13 @@ class GestureTests(unittest.TestCase):
             self.now += .015
         return events
 
-    def test_shortcut_requires_space_and_left_alt(self):
+    def test_shortcut_accepts_ctrl_h_or_ctrl_alt_space(self):
         def chord(keys):
             return server.App._selection_chord(lambda key: 0x8000 if key in keys else 0)
         self.assertTrue(chord({0x11, 0xA4, 0x20}))
+        self.assertTrue(chord({0x11, 0x48}))
         for keys in ({0x11, 0xA4}, {0x11, 0xA4, 0x78}, {0x11, 0xA5, 0x20},
-                     {0x11, 0xA4, 0xA5, 0x20}):
+                     {0x11, 0xA4, 0xA5, 0x20}, {0x11, 0xA5, 0x48}):
             self.assertFalse(chord(keys))
 
     def test_closes_while_held_once_and_fades(self):
@@ -73,7 +74,7 @@ class GestureTests(unittest.TestCase):
                 self.session.cancel()
                 self.session.sample(loop()[0], BOUNDS, True, window=WINDOW)
                 if change == "timeout":
-                    self.now += 5
+                    self.now += scribble.STROKE_SECONDS + 1
                 for point in loop()[1:]:
                     state = self.session.sample(point, (800, 0, 1600, 450) if change == "bounds" else BOUNDS,
                                                 True, escape=change == "escape",
@@ -127,7 +128,7 @@ class GestureTests(unittest.TestCase):
         self.session.sample((100, 100), None, False)
         self.assertIsNone(self.session.claim())
 
-    def test_invalid_trail_fades_and_second_loop_invalidates_first(self):
+    def test_invalid_trail_fades_and_cursor_motion_keeps_selection(self):
         self.session.sample((100, 100), BOUNDS, True, window=WINDOW)
         self.session.sample((140, 120), BOUNDS, True, window=WINDOW)
         state = self.session.sample((140, 120), None, False)
@@ -141,9 +142,18 @@ class GestureTests(unittest.TestCase):
         generation = self.draw()[0]
         self.session.bind_capture(generation, b"crop", {"target": "fixture"})
         state = self.session.sample((400, 130), BOUNDS, True, window=WINDOW)
-        self.assertEqual(state["status"], "invalid")
-        self.assertFalse(self.session.valid(generation))
-        self.assertEqual(self.session.claim()["status"], "invalid")
+        self.assertEqual(state["status"], "selected")
+        self.assertTrue(self.session.valid(generation))
+        self.assertEqual(self.session.claim()["status"], "selected")
+
+    def test_slow_loop_can_take_more_than_four_seconds(self):
+        generations = []
+        for point in loop():
+            state = self.session.sample(point, BOUNDS, True, window=WINDOW)
+            if state["completed_generation"] is not None:
+                generations.append(state["completed_generation"])
+            self.now += .08
+        self.assertEqual(len(generations), 1)
 
     def test_capture_checks_ownership_consent_and_never_retries(self):
         app = server.App.__new__(server.App)
@@ -162,6 +172,7 @@ class GestureTests(unittest.TestCase):
             capture.side_effect = changed
             app._bind_scribble_frame(generation)
             capture.assert_called_once()
+            self.assertEqual(self.session.sample(loop()[-1], BOUNDS, True, window=WINDOW)["status"], "capture_failed")
             self.assertEqual(self.session.claim()["status"], "invalid")
         self.session.cancel()
         generation = self.draw()[0]
@@ -196,6 +207,56 @@ class GestureTests(unittest.TestCase):
             agent.handle("What is this?", source="companion", selection=selection)
             capture.assert_not_called()
             model.vision.assert_not_called()
+
+    def test_drawn_region_reaches_reply_and_opens_a_paper_card(self):
+        import test_lesson_session
+        test_lesson_session.LessonIntegration.setUp(self)
+        generation = self.draw()[0]
+        selected = self.session.selection_for_binding(generation)
+        image, metadata = frame()
+        crop = scribble.crop_frame(image, selected, BOUNDS)
+        info = brain.screen_grounding.frame_info(image, metadata, WINDOW, DISPLAY)
+        self.session.bind_capture(generation, crop, info)
+        self.app.scribble = self.session
+        self.app._turns_lock = threading.Lock()
+        self.app._active_turns = set()
+        self.app.brain.handle.return_value = "The answer is 42."
+        self.app.reply("Why is the answer 42?", source="companion")
+        selection = self.app.brain.handle.call_args.kwargs["selection"]
+        self.assertEqual(selection["crop"], crop)
+        requests = [c.args[0] for c in server.desktop_shell.request.call_args_list]
+        self.assertTrue(any(action.startswith("card-open-") for action in requests))
+
+    def test_failed_paper_open_is_reported(self):
+        import test_lesson_session
+        test_lesson_session.LessonIntegration.setUp(self)
+        self.app.brain.handle.return_value = "The answer is 42."
+        with patch.object(self.app, "present_card", return_value=False):
+            result = self.app._reply_turn("Explain it", "companion", threading.Event(),
+                                          {"status": "selected", "crop": b"fixture"})
+        self.assertIn("could not open the desktop note", result)
+
+    def test_draw_request_with_selected_region_uses_vision_path(self):
+        import test_lesson_session
+        test_lesson_session.LessonIntegration.setUp(self)
+        self.app.brain.handle.return_value = "A diagram of the selected object."
+        selection = {"status": "selected", "crop": b"fixture"}
+        with patch.object(server, "generate_paper_scene") as text_only:
+            self.app._reply_turn("Draw a 3D model of this", "companion",
+                                 threading.Event(), selection)
+        text_only.assert_not_called()
+        self.assertIs(self.app.brain.handle.call_args.kwargs["selection"], selection)
+
+    def test_selected_3d_request_uses_grounded_description(self):
+        import test_lesson_session
+        test_lesson_session.LessonIntegration.setUp(self)
+        self.app.brain.handle.return_value = "A blue cube with six faces."
+        selected = {"status": "selected", "crop": b"fixture", "valid": lambda: True}
+        with patch.object(server, "generate_paper_scene", return_value=("Cube", [{"kind": "scene3d", "scene": {}}])) as generator, \
+             patch.object(self.app, "present_card", return_value=True) as card:
+            self.app._reply_turn("Draw a 3D model of this", "companion", threading.Event(), selected)
+        self.assertIn("blue cube", generator.call_args.args[1])
+        self.assertEqual(card.call_args.args[2][0]["kind"], "scene3d")
 
 
 if __name__ == "__main__":

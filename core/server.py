@@ -58,7 +58,7 @@ import viewport_guard
 import windows_file_identity
 from brain import (Brain, SCENE_PROTOCOL, VISUAL_SCHEMA_VERSION, VISUAL_RESPONSE_MARKER,
                    is_plain_information_request,
-                   _parse_visual_response, _sample_graph, current_screen_request, selection_applies)
+                   _parse_visual_response, _sample_graph, current_screen_request, selection_applies, selection_allowed)
 from voice import Listener, SentenceQueue, Speaker, WakeWordListener, choose_locale, list_microphones
 
 ROOT = config.APP_DIR
@@ -821,7 +821,7 @@ class App:
         try:
             key = ctypes.windll.user32.GetAsyncKeyState
             # Exclude AltGr, which Windows also reports as Ctrl+Alt.
-            chord = self._selection_chord(key)
+            chord = self._selection_chord(key) or bool(getattr(self, "_selection_held", lambda: False)())
             # Ctrl+Alt+F9 is the existing dictation shortcut.
             escape = bool(key(0x1B) & 0x8000)
             shortcut = bool(chord and key(0x78) & 0x8000)
@@ -836,8 +836,12 @@ class App:
 
     @staticmethod
     def _selection_chord(key):
-        return bool(key(0x11) & 0x8000 and key(0xA4) & 0x8000
-                    and not key(0xA5) & 0x8000 and key(0x20) & 0x8000)
+        ctrl = bool(key(0x11) & 0x8000)
+        left_alt = bool(key(0xA4) & 0x8000)
+        right_alt = bool(key(0xA5) & 0x8000)
+        return bool(ctrl and not right_alt and (
+            (not left_alt and key(0x48) & 0x8000)
+            or (left_alt and key(0x20) & 0x8000)))
 
     def _bind_scribble_frame(self, generation):
         crop = info = None
@@ -1510,7 +1514,9 @@ class App:
                 return ""
             self._active_turns.add(cancel_event)
         selection = (self.scribble.claim()
-                     if source == "companion" and selection_applies(user_text) else None)
+                     if source == "companion" and
+                     (selection_applies(user_text) or
+                      (selection_allowed(user_text) and self.scribble.has_selection())) else None)
         metrics = getattr(self, "metrics", None)
         visual_turn = getattr(self, "_visual_turn", None)
         turn = metrics.begin() if metrics and visual_turn else None
@@ -1856,7 +1862,7 @@ class App:
                     stream_timer.start()
 
         try:
-            selection_args = {"selection": selection} if selection and selection_applies(user_text) else {}
+            selection_args = {"selection": selection} if selection else {}
             if (source == "companion" and selection_applies(user_text) and not selection
                     and (scribble.refers_to_selection(user_text)
                          or re.search(r"^\s*bu\s+(?:ne|nedir|neden|nasıl)\b", user_text, re.I))):
@@ -1869,7 +1875,33 @@ class App:
                 r"\s*(?:show (?:that|this|your (?:last|previous) answer) (?:on (?:a |the )?(?:paper|card)|as (?:a )?(?:paper|card))"
                 r"|(?:make|create|show) (?:a |the )?(?:paper card|note card)(?: (?:from|of) (?:that|this|your last answer))?"
                 r"|(?:bunu|son yanıtını) (?:kâğıda|kağıda|nota) (?:yaz|dök))\s*[.!?]*\s*", user_text, re.I)
-            if recall:
+            if selection:
+                # A fresh, explicitly drawn region is the context for this
+                # turn, including requests that also mention graphs or 3D.
+                # Never route such requests to text-only drawing generators.
+                answer = self.brain.handle(
+                    user_text, allow_screen_capture=True, source=source,
+                    cancel_event=cancel_event, **selection_args, **thread_args)
+                # Only use the image-grounded answer as descriptive input.
+                # Never run model-generated instructions or capture a second frame.
+                selected_mode = drawing_mode(user_text)
+                selection_valid = selection.get("valid", lambda: False)
+                if (selection.get("status") == "selected" and selected_mode in {"2d", "3d"}
+                        and isinstance(answer, str) and answer.strip()
+                        and not answer.lower().startswith(("i could not", "i can't", "i cannot",
+                                                           "screen request cancelled", "the selected",
+                                                           "the screen or target"))
+                        and not _unsafe_visual_input(answer) and selection_valid()
+                        and not cancel_event.is_set()):
+                    prompt = ("Draw a 3D model of " if selected_mode == "3d" else "Draw a 2D diagram of ")
+                    prompt += answer[:700]
+                    generator = generate_paper_scene if selected_mode == "3d" else generate_paper_diagram
+                    _, visual_items = generator(self.brain.llm, prompt, cancel_event)
+                    if selection_valid() and not cancel_event.is_set():
+                        self._visual_turn.card_items = visual_items
+                        if not visual_items:
+                            answer += "\nI could not create a reliable drawing of the selected area."
+            elif recall:
                 answer = self.brain.handle(user_text, allow_screen_capture=False, source=source,
                                            cancel_event=cancel_event, lesson_context=recall, **thread_args)
             elif paper_request:
@@ -1977,6 +2009,18 @@ class App:
                     self.present_card("Note", note.group(1).strip()[:8000], thread=thread)
                 except ValueError:
                     pass
+            elif (source == "companion" and selection and selection.get("status") == "selected"
+                  and answer and not answer.startswith(("I could not", "Screen request cancelled",
+                                                         "The screen or target changed",
+                                                         "Something went wrong"))):
+                try:
+                    opened = self.present_card("Helpie visual answer", "" if lesson else answer[:8000],
+                                               card_items, thread=thread, response_id=response_id,
+                                               turn=suggestion_turn if lesson else None)
+                except ValueError:
+                    opened = False
+                if not opened:
+                    answer += "\nI could not open the desktop note. Please try again."
             elif (source in {"companion", "chat"} and card_items and (
                     any(item.get("kind") in {"scene2d", "scene3d", "graph", "math_lesson"} for item in card_items)
                     or (source == "companion" and (standalone_graph_request(user_text) or re.search(

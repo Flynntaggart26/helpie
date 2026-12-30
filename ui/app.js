@@ -4000,15 +4000,18 @@ function updateOverlayScribble(root, stroke, monitor) {
     && bounds[0] === monitor.left && bounds[1] === monitor.top
     && bounds[2] === monitor.left + monitor.width && bounds[3] === monitor.top + monitor.height;
   const points = sameDisplay && Array.isArray(stroke.points) ? stroke.points : [];
-  svg.setAttribute("viewBox", `0 0 ${monitor.width || 1} ${monitor.height || 1}`);
-  line.setAttribute("points", points.filter(p => Array.isArray(p) && p.length === 2
-    && p.every(Number.isFinite)).map(p => `${p[0] - monitor.left},${p[1] - monitor.top}`).join(" "));
+  const viewBox = `0 0 ${monitor.width || 1} ${monitor.height || 1}`;
+  if (svg.getAttribute("viewBox") !== viewBox) svg.setAttribute("viewBox", viewBox);
+  const coordinates = points.filter(p => Array.isArray(p) && p.length === 2
+    && p.every(Number.isFinite)).map(p => `${p[0] - monitor.left},${p[1] - monitor.top}`).join(" ");
+  if (line.getAttribute("points") !== coordinates) line.setAttribute("points", coordinates);
   svg.style.opacity = String(Math.max(0, Math.min(1, Number(stroke?.opacity) || 0)));
   svg.style.visibility = points.length > 1 ? "visible" : "hidden";
-  const visible = sameDisplay && ["drawing", "selected", "invalid"].includes(stroke?.status);
+  const visible = sameDisplay && ["drawing", "selected", "invalid", "capture_failed"].includes(stroke?.status);
   status.hidden = !visible;
-  const label = stroke?.status === "drawing" ? "Tracing selection · hold Ctrl+Alt+Space"
+  const label = stroke?.status === "drawing" ? "Tracing selection · keep the talk shortcut held"
     : stroke?.status === "selected" ? "Area selected · ask about this area"
+    : stroke?.status === "capture_failed" ? "Capture failed · check screen access and active window"
     : "Selection unclear · trace one closed loop";
   if (status.textContent !== label) {
     status.textContent = label;
@@ -4120,7 +4123,7 @@ async function pollOverlayState() {
   try {
     let lastPointer = "", idleFrames = 0;
     while (document.querySelector(".overlay-root") && window.helpieOverlayActive) {
-      let delay = 20;
+      let delay = 33;
       try {
         const data = await api("/api/overlay/state");
         const state = data.state || "idle";
@@ -4362,13 +4365,15 @@ async function boot() {
     tour.title = "Send a view of this desktop to your selected model for a guided tour";
     tour.onclick = async () => {
       tour.disabled = true;
+      tour.textContent = "Working";
+      tour.setAttribute("aria-busy", "true");
       try {
         const result = await api("/api/ask", {method: "POST", body: JSON.stringify({
           source: "companion", text: "Show me around my desktop"
         })});
         tour.title = result.reply || "Desktop tour";
       } catch { tour.title = "Could not start the desktop tour. Try again."; }
-      finally { tour.disabled = false; }
+      finally { tour.disabled = false; tour.textContent = "Tour"; tour.removeAttribute("aria-busy"); }
     };
     document.body.appendChild(tour);
     const next = document.createElement("button");

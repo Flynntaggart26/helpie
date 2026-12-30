@@ -177,7 +177,9 @@ def current_screen_request(text: str) -> bool:
     text = text or ""
     return bool(not _NONCURRENT_SCREEN_RE.search(text)
                 and not _SCREEN_TECHNICAL_TOPIC_RE.search(text) and (
-        SCREEN_REQUEST_RE.search(text) or (
+        SCREEN_REQUEST_RE.search(text) or re.search(
+            r"\b(?:look at|view|read|inspect|analy[sz]e|capture)\s+(?:my|the|this)\s+(?:screen|display)\b",
+            text, re.I) or (
             GENERATED_VISUAL_RE.search(text)
             and re.search(r"\b(?:on (?:my|the|this) (?:screen|display)|ekran(?:a|ıma|ima|da|ımda|imda))\b",
                           text, re.I))))
@@ -232,6 +234,11 @@ def selection_applies(text: str) -> bool:
                 or COMPANION_PROBLEM_RE.fullmatch((text or "").strip())
                 or CONTEXTUAL_VISUAL_RE.search(text or "")
                 )
+
+
+def selection_allowed(text: str) -> bool:
+    """A drawn selection supplies context unless the user explicitly declines it."""
+    return not bool(_NONCURRENT_SCREEN_RE.search(text or ""))
 GRAPH_FUNCTIONS = {
     "sin": math.sin, "cos": math.cos, "tan": math.tan,
     "sqrt": math.sqrt, "abs": abs, "ln": math.log, "log": math.log10,

@@ -7,10 +7,38 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
-from ptt_shortcut import PushToTalkGate
+from ptt_shortcut import PushToTalkGate, DoubleControlTap
 
 
 class PushToTalkGateTests(unittest.TestCase):
+    def test_double_control_opens_once_without_interfering_with_chords(self):
+        now = [0.0]
+        taps = DoubleControlTap(lambda: now[0])
+        def tap():
+            self.assertFalse(taps.event("ctrl", "down"))
+            now[0] += .1
+            return taps.event("ctrl", "up")
+        self.assertFalse(tap())
+        now[0] += .1
+        self.assertTrue(tap())
+        self.assertFalse(tap())
+        taps.event("h", "down")
+        now[0] += .1
+        self.assertFalse(tap())
+        now[0] += 1
+        self.assertFalse(tap())
+
+    def test_selection_tracks_suppressed_ctrl_h_and_release(self):
+        gate = PushToTalkGate(hold_h=True)
+        gate.set_ready(True)
+        gate.event("ctrl", "down")
+        gate.event("h", "down")
+        gate.h_since -= .5
+        gate.set_ready(True)
+        self.assertTrue(gate.selection_held())
+        gate.event("h", "up")
+        self.assertFalse(gate.selection_held())
+
     def test_ctrl_h_tap_only_opens(self):
         gate = PushToTalkGate(hold_h=True)
         gate.event("left ctrl", "down")
